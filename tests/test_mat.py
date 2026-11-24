@@ -252,6 +252,13 @@ def test_pyafq_end_to_end(tmp_path):
         axis = 0 if b == "A" else 1
         assert (np.argmax(sf[:, :3], 1) == axis).all() and (sf[:, 1 - axis] < 0.05 * sf[:, axis]).all()
     assert (out / "sub-01_desc-mpat_table.tsv").exists()
+    # --rois-only: the gates and ends as the solves use them, on a page, nothing solved
+    from mpat.afq import write_rois
+
+    page = write_rois(make_afq(f, tmp_path / "afq"), out_dir=str(tmp_path / "rois"))
+    html = open(page).read()
+    assert '"role": "exclude"' in html and '"role": "ends"' in html and '"role": "include"' not in html
+    assert (tmp_path / "rois" / "sub-01_bundle-A_desc-gates_mask.nii.gz").exists()
     pytest.importorskip("ipyniivue")
     nv = mpat.view(out, glyphs=["A"])
     assert [m.name for m in nv.meshes] == ["A_core.obj", "B_core.obj", "A_glyphs.mz3"]
@@ -261,6 +268,9 @@ def test_pyafq_end_to_end(tmp_path):
     from mpat.viewer import glyph_mesh, save_html, scene
 
     S = scene(out, glyphs=True)
+    R = scene(out, rois=True)                   # gated bundles as solved: gates with the exclusions, no includes
+    roles = {v["role"] for v in R["volumes"]}
+    assert "exclude" in roles and "include" not in roles
     g = S["glyphs"][0]
     dA = nib.load(out / "sub-01_bundle-A_desc-density_map.nii.gz").get_fdata()
     assert len(g["ijk"]) == (dA >= 1e-2 * dA.max()).sum()
@@ -269,3 +279,30 @@ def test_pyafq_end_to_end(tmp_path):
     page = save_html(tmp_path / "view.html", out, glyphs=True)
     html = open(page).read()
     assert '"role": "glyphs"' in html and "followGlyphs" in html and "cdn.jsdelivr.net/npm/@niivue/niivue@" in html
+
+
+def test_pyafq_flowlines(tmp_path):
+    """--flowlines on basic MPAT: each bundle's current along its axis (A: x, B: y, where they
+    cross too) and N lines along it, most from one end to the other, weighted to its density."""
+    pytest.importorskip("AFQ")
+    import json
+
+    from synthetic_subject import make_afq, make_subject
+
+    import mpat
+
+    f = make_subject(tmp_path / "raw")
+    mpat.run(make_afq(f, tmp_path / "afq"), n_proc=2, max_mem="2GB", flowlines=300, cores=False, viz=False)
+    out = tmp_path / "afq" / "mpat"
+    for b, axis in (("A", 0), ("B", 1)):
+        J = nib.load(out / f"sub-01_bundle-{b}_desc-current_dwimap.nii.gz").get_fdata()
+        d = nib.load(out / f"sub-01_bundle-{b}_desc-density_map.nii.gz").get_fdata()
+        m = d > 1e-1 * d.max()
+        a = np.abs(J[m])
+        assert a[:, axis].sum() > 0.9 * a.sum()          # (near the ends it fans out into the end ROI)
+        lines = nib.streamlines.load(out / f"sub-01_bundle-{b}_desc-currentlines_tractography.trk").streamlines
+        assert len(lines) == 300
+        s = json.load(open(out / f"sub-01_bundle-{b}_desc-flowlines.json"))
+        assert s["current"]["reach_both_ends"] > 0.8 * 300 and s["current"]["weight_fit_residual_l1"] < 0.5
+        assert json.load(open(out / f"sub-01_bundle-{b}_desc-summary.json"))["result"]["current_toward"] in (
+            "start", "end")

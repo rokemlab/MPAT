@@ -513,6 +513,25 @@ def fused_regs(block, regs_per_sm=65536, blocks=2):
     return 0 if cap >= 255 else int(cap)
 
 
+@wp.func
+def _steer(m: int, M: int, v: int, steer: int, omega: wp.array(dtype=wp.vec3), kpk: wp.array2d(dtype=wp.vec3),
+           kpu: wp.array2d(dtype=wp.vec3)):
+    # curvature steering: direction m's fODF in voxel v tilted by exp(omega_m . u), u the bend of the
+    # voxel's peak along m (within 30 degrees; galerkin.steering_field); 1 without
+    em = float(1.0)
+    if steer != 0 and m < M:
+        om = omega[m]
+        best = float(0.8660254)
+        u = wp.vec3()
+        for j in range(kpk.shape[1]):
+            c = wp.abs(wp.dot(om, kpk[v, j]))
+            if c > best:
+                best = c
+                u = kpu[v, j]
+        em = wp.exp(wp.dot(om, u))
+    return em
+
+
 def fused_point_kernels(M):
     """The turns at points, a thread block per bin:
         xn(p)_j = sum_q wq(q) fq(p, q) phi_j(u_q) sum_{l in the cone of p's direction} zq(l, q) (y(l) . phi(u_q))
@@ -524,7 +543,8 @@ def fused_point_kernels(M):
     The fODF at the points is computed in the turn (no tables).  With ``use_stop``, a point flagged
     in ``stopq`` (Nv, kb^3 Q) is where walkers stop (pyAFQ's interpolated stopping): forward, the
     walkers landed there end in its voxel (added to ``ends``) and do not turn; backward, landing
-    there is worth tgrid of its voxel.  Laid out for latency: a thread per direction (block ``fused_block(M)``) keeps in its
+    there is worth tgrid of its voxel.  With ``steer``, each direction's fODF is tilted toward its
+    peak's bend (``_steer``), the same in both.  Laid out for latency: a thread per direction (block ``fused_block(M)``) keeps in its
     registers what is fixed over the bin -- its landing and state entries, w, its cone's range,
     the walkers that landed (forward) or the importance of its state (backward), its 8 corner
     fODF values and its accumulated coefficients -- so that the loop over the points reads only
@@ -552,7 +572,8 @@ def fused_point_kernels(M):
                   wq: wp.array(dtype=wp.float32), phi: wp.array(dtype=vec10), lidx: wp.array2d(dtype=wp.int32),
                   eidxT: wp.array2d(dtype=wp.int32), conep: wp.array(dtype=wp.int32), conei: wp.array(dtype=wp.uint16),
                   y: wp.array2d(dtype=vec10), stopq: wp.array2d(dtype=wp.uint8), use_stop: int,
-                  ends: wp.array(dtype=wp.float64), xn: wp.array2d(dtype=vec10)):
+                  ends: wp.array(dtype=wp.float64), xn: wp.array2d(dtype=vec10), omega: wp.array(dtype=wp.vec3),
+                  kpk: wp.array2d(dtype=wp.vec3), kpu: wp.array2d(dtype=wp.vec3), steer: int):
         v, s, m = wp.tid()
         F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
         A = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
@@ -570,6 +591,7 @@ def fused_point_kernels(M):
             wm = w[m]
             q0 = conep[m]
             q1 = conep[m + 1]
+        em = _steer(m, M, v, steer, omega, kpk, kpu)
         yv = vec10()
         if l >= 0:
             yv = y[l, s]
@@ -626,7 +648,7 @@ def fused_point_kernels(M):
             gy = 1.0 - fr[1]
             gz = 1.0 - fr[2]
             val = (gx * (gy * (gz * c0 + fr[2] * c1) + fr[1] * (gz * c2 + fr[2] * c3))
-                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7)))
+                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7))) * em
             F[m] = val                                                          # the fODF at the point
             cut = thr * wp.tile_max(F)[0]
             x = val
@@ -663,7 +685,9 @@ def fused_point_kernels(M):
                   wq: wp.array(dtype=wp.float32), phi: wp.array(dtype=vec10), lidx: wp.array2d(dtype=wp.int32),
                   eidxT: wp.array2d(dtype=wp.int32), conep: wp.array(dtype=wp.int32), conei: wp.array(dtype=wp.uint16),
                   alive: wp.array(dtype=wp.uint8), g: wp.array2d(dtype=vec10), stopq: wp.array2d(dtype=wp.uint8),
-                  use_stop: int, tgrid: wp.array3d(dtype=wp.float32), h: wp.array2d(dtype=vec10)):
+                  use_stop: int, tgrid: wp.array3d(dtype=wp.float32), h: wp.array2d(dtype=vec10),
+                  omega: wp.array(dtype=wp.vec3), kpk: wp.array2d(dtype=wp.vec3), kpu: wp.array2d(dtype=wp.vec3),
+                  steer: int):
         v, s, m = wp.tid()
         F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
         B = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
@@ -680,6 +704,7 @@ def fused_point_kernels(M):
             wm = w[m]
             q0 = conep[m]
             q1 = conep[m + 1]
+        em = _steer(m, M, v, steer, omega, kpk, kpu)
         gv = vec10()
         if p >= 0:
             gv = g[p, s]
@@ -742,7 +767,7 @@ def fused_point_kernels(M):
             gy = 1.0 - fr[1]
             gz = 1.0 - fr[2]
             val = (gx * (gy * (gz * c0 + fr[2] * c1) + fr[1] * (gz * c2 + fr[2] * c3))
-                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7)))
+                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7))) * em
             F[m] = val
             cut = thr * wp.tile_max(F)[0]
             x = val
@@ -835,6 +860,16 @@ def density(edir: wp.array(dtype=wp.int32), evox: wp.array(dtype=wp.int32), vijk
                     wp.atomic_add(rho, m, c, sign * tv * wp.dot(Bc[i], cvec))
 
 
+@wp.kernel
+def rho_voxels(rho: wp.array2d(dtype=wp.float32), out: wp.array(dtype=wp.float64)):
+    # out(voxel) = the density summed over the directions (rho: (M, voxels))
+    v = wp.tid()
+    acc = wp.float64(0.0)
+    for m in range(rho.shape[0]):
+        acc += wp.float64(rho[m, v])
+    out[v] = acc
+
+
 # ------------------------------------------------------------------ launches
 @wp.func
 def trace(P: wp.vec3, B0: wp.vec3i, d: wp.vec3, kb: int, vid: wp.array3d(dtype=wp.int32),
@@ -911,15 +946,19 @@ def launch(mode: int, fvox: wp.array(dtype=wp.int32), fgv: wp.array(dtype=wp.vec
            dvec: wp.array(dtype=wp.vec3), smm: float, kb: int, bval: wp.array3d(dtype=wp.float32),
            tgrid: wp.array3d(dtype=wp.float32), lidx: wp.array2d(dtype=wp.int32), lzi: wp.array2d(dtype=wp.float32),
            h: wp.array2d(dtype=vec10), sign: float,
-           y: wp.array2d(dtype=vec10), outv: wp.array3d(dtype=wp.float64), rho: wp.array2d(dtype=wp.float32)):
+           y: wp.array2d(dtype=vec10), outv: wp.array3d(dtype=wp.float64), rho: wp.array2d(dtype=wp.float32),
+           ldir: wp.vec3):
     # Walkers launched through face f (from the grey-matter voxel fgv into the white-matter
     # voxel fvox) at its point g, in each direction of the fODF there that enters: f w |Omega.n|
-    # per face, shared evenly by its points.  Their first step, by mode: LAUNCHED, count them
-    # (outv, at the launch voxel); FORWARD (bval-weighted), project
-    # those that land onto their landing bin (y, divided by their cone's fODF mass as
-    # fwd_shift's) and count those that leave (outv, where);
-    # REACH, add up their importance (h, or tgrid where they leave) at the launch voxel (outv);
-    # DENSITY (bval-weighted), the bundle density of their first step (rho)
+    # per face, shared evenly by its points.  They start spread evenly over the white-matter bin
+    # next to the face (its constant: exact, as a seed anywhere in the voxel), heading that way --
+    # not in a sheet at the face, which a bin's quadratic cannot hold without dipping below zero
+    # and overshooting (speckles beside every launch).  By mode: LAUNCHED, count them (outv, at
+    # the launch voxel); FORWARD (bval-weighted), put them in that bin's landing (y, divided by
+    # their cone's fODF mass as fwd_shift's): the turn and the steps take them on; REACH, add up
+    # their importance there (h: its mean over the bin) at the launch voxel (outv); DENSITY: none
+    # (they have not moved yet: the forward's steps count their paths).  ldir != 0: only in the
+    # directions with Omega.ldir > 0
     f, g = wp.tid()
     cv = fvox[f]
     if alive[cv] == wp.uint8(0):
@@ -931,16 +970,18 @@ def launch(mode: int, fvox: wp.array(dtype=wp.int32), fgv: wp.array(dtype=wp.vec
         if bv == 0.0:
             return
     pt = gpts[g]
-    P = fp0[f] + pt[0] * f3(fu[f]) + pt[1] * f3(fv[f])
     B0 = fb0[f] + int(wp.floor(pt[0])) * fu[f] + int(wp.floor(pt[1])) * fv[f]
     ax = fax[f]
     sg = float(fsg[f])
     sb = sublin(B0, vox(B0, kb), kb) * ib          # the fODF of the bin the walkers start in
     share = bv / float(gpts.shape[0])
+    gated = wp.length_sq(ldir) > 0.0
     acc = float(0.0)
     for m in range(omega.shape[0]):
         cosv = omega[m][ax] * sg
         if cosv <= 0.0:
+            continue
+        if gated and wp.dot(omega[m], ldir) <= 0.0:
             continue
         e = eidx[m, cv]
         if e < 0:
@@ -949,30 +990,15 @@ def launch(mode: int, fvox: wp.array(dtype=wp.int32), fgv: wp.array(dtype=wp.vec
         if mode == 0:
             acc += W
             continue
-        d = dvec[m]
-        res = trace(P, B0, d, kb, vid, alive, 0.0, rho, m)
-        lb = wp.vec3i(res[0], res[1], res[2])
-        if mode == 1:
-            if res[3] == 0:
-                lv = vox(lb, kb)
-                l = lidx[look(vid, lv), m]
-                if l >= 0:
-                    sl = sublin(lb, lv, kb)
-                    wp.atomic_add(y, l, sl, (W * lzi[l, sl * ib]) * basis(P + d - f3(lb)))
-            elif res[3] == 1:
-                wp.atomic_add(outv, lb[0], lb[1], lb[2], wp.float64(W))
+        if mode == 3:
             continue
-        val = float(0.0)
-        if res[3] == 0:
-            lv = vox(lb, kb)
-            l = lidx[look(vid, lv), m]
-            if l >= 0:
-                val = wp.dot(basis(P + d - f3(lb)), h[l, sublin(lb, lv, kb)])
-        elif res[3] == 1:
-            val = tval(tgrid, lb)
-        if mode == 2:
-            acc += W * val
-        elif val != 0.0:
-            trace(P, B0, d, kb, vid, alive, sign * W * val * smm, rho, m)
+        l = lidx[cv, m]                   # the launch bin's landing heading m
+        if l < 0:
+            continue
+        sl = sublin(B0, vox(B0, kb), kb)
+        if mode == 1:
+            wp.atomic_add(y, l, sl, vec10(W * lzi[l, sl * ib], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        else:
+            acc += W * h[l, sl][0]
     if (mode == 0 or mode == 2) and acc != 0.0:
         wp.atomic_add(outv, gv[0], gv[1], gv[2], wp.float64(acc))

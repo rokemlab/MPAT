@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 (live)=
 # Watching a run: the live view
 
@@ -51,7 +47,7 @@ The density so far is drawn as a volume, with no background image:
   its peak, in the color map of the MIP collage (magma).
 - **Opacity** rises along the same scale as level$^\gamma$. With a steep rise the bundle's
   core is solid and its wide, faint outskirts are a haze that does not hide it. **Core over
-  haze** sets $\gamma$ (6 at the start) and **Opacity** the opacity at the peak.
+  haze** sets $\gamma$ (1 at the start) and **Opacity** the opacity at the peak.
 
 Each frame is relative to the bundle's own peak so far, so an early frame is not dimmer than
 a late one, only smaller.
@@ -95,6 +91,21 @@ transition matrix: on the tests' phantoms, the same number of backward steps and
 forward step. Each column needs one more array (7 instead of 6), so slightly fewer bundles
 share a group for the same `max_mem`. A bundle's summary marks its solves with
 `"interleaved": true`.
+
+## With `--galerkin`
+
+`mpat ... --galerkin --live` draws Galerkin's bundles the same way, for bundles launched from
+their ROIs (not with `--galerkin-seed-mask`). Each forward and its backward take turns, a step
+of each (`Galerkin.interleave`). There the two are independent: the forward is launched from
+one end's voxels, the backward spreads from the other end, and the backward takes as many
+steps as the forward. So the solves are the sequential ones, step for step, and the results
+are the same. The bundle so far, drawn at every step, is the sequential solver's density
+formula applied to the walkers summed so far and the importance so far. At the forward's last
+step it is the bundle. The live view turns off pruning and stops each forward on the walkers
+left (`until="walkers"`).
+
+Interleaving needs one more state and a copy of the density on the GPU. `--movie` interleaves
+too, and each frame then has three rows: the walkers, the importance and the bundle so far.
 
 ## From your own code
 

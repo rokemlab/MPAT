@@ -147,7 +147,9 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
     write_missing_cores  compute cores that are not on disk yet and save them next to the maps
     rois             show each bundle's include ROIs (green) and exclude ROIs (red) as overlay
                      volumes (ray-marched in 3-D), from the ``_desc-include_mask`` /
-                     ``_desc-exclude_mask`` files mpat.run writes
+                     ``_desc-exclude_mask`` files mpat.run writes; a gated bundle (with a
+                     ``_desc-gates_mask``) as solved: its gates with its exclude ROIs (red), its
+                     include ROIs not shown; its start and end ROIs (blue)
     roi_opacity      of those overlays (1: opaque)
     """
     import json
@@ -203,7 +205,7 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
     S["glyph_color"] = glyph_color
     every = []
     merge = len(files) > 1 and colormap != "bundle"     # one density volume: the max over bundles
-    merged = dict(density=None, include=None, exclude=None)
+    merged = dict(density=None, include=None, exclude=None, ends=None)
     enc = min(floor, DENSITY_RANGE)   # encoded down to DENSITY_RANGE; cal_min shows it from `floor`
     for i, (name, f) in enumerate(files.items()):
         img, dfull = dens[name]
@@ -226,10 +228,24 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
                                      cal_min=_u8_level(floor, enc), cal_max=255, floor=floor, enc_floor=enc,
                                      opacity=density_opacity if (S["volumes"] or not show_density) else 1.0))
         if rois:   # binary masks: 0 below cal_min (transparent), 1 in the ROI's colour map
+            gated = f.get("gates") is not None
             for role, cmap_roi in ROI_COLORMAPS.items():
-                if f.get(role) is None:
-                    continue
-                m = np.asarray(nib.load(f[role]).dataobj)[cut] > 0
+                # a gated bundle as it was solved: its include ROIs became gates, which are
+                # exclusions -- shown with its exclude ROIs, its include ROIs not at all; the
+                # start and end ROIs (as cut or made) together
+                if role == "ends":
+                    parts = [f[k] for k in ("start", "end") if f.get(k) is not None]
+                    if not parts:
+                        continue
+                    m = np.any([np.asarray(nib.load(q).dataobj)[cut] > 0 for q in parts], axis=0)
+                else:
+                    if f.get(role) is None or (gated and role == "include"):
+                        if not (gated and role == "exclude"):
+                            continue
+                    m = (np.zeros(d.shape, bool) if f.get(role) is None
+                         else np.asarray(nib.load(f[role]).dataobj)[cut] > 0)
+                    if gated and role == "exclude":
+                        m |= np.asarray(nib.load(f["gates"]).dataobj)[cut] > 0
                 if merge:
                     merged[role] = m if merged[role] is None else merged[role] | m
                 elif m.any():
@@ -437,7 +453,7 @@ def view(folder, height=640, **kwargs):
     return nv
 
 
-ROI_COLORMAPS = {"include": "green", "exclude": "red"}   # NiiVue colour maps of the ROI overlays
+ROI_COLORMAPS = {"include": "green", "exclude": "red", "ends": "blue"}   # NiiVue colour maps of the ROI overlays
 NIIVUE_CDN = "https://cdn.jsdelivr.net/npm/@niivue/niivue@0.65.0/dist/niivue.umd.js"
 
 

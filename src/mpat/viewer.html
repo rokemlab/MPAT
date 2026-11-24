@@ -316,8 +316,11 @@ __NIIVUE__
       if (vIdx("density", key) >= 0) { densOn[key] = true; chip("Density", true, (on) => { densOn[key] = on; applyDensity(); }); }
       if (vIdx("include", key) >= 0 || vIdx("exclude", key) >= 0)
         chip("ROIs", true, (on) => showVols([vIdx("include", key), vIdx("exclude", key)], on));
+      if (vIdx("ends", key) >= 0)
+        chip("Ends", true, (on) => showVols([vIdx("ends", key)], on));
     };
-    if (vIdx("density", "all") >= 0 || vIdx("include", "all") >= 0 || vIdx("exclude", "all") >= 0)
+    if (vIdx("density", "all") >= 0 || vIdx("include", "all") >= 0 || vIdx("exclude", "all") >= 0 ||
+        vIdx("ends", "all") >= 0)
       layerChips(row("All bundles (largest per voxel)", null, null), "all");
     for (const b of D.bundles) {
       let st = null;

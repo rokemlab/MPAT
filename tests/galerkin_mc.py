@@ -1,4 +1,5 @@
-"""A Monte Carlo of mpat.galerkin's walkers (numba): the same launches, steps, turns and ends,
+"""A Monte Carlo of mpat.galerkin's walkers (numba): the same launches (anywhere in the white-matter
+voxel next to a launch face, heading into it, turned before the first step), steps, turns and ends,
 sampled walker by walker -- the reference the scheme's densities converge to."""
 import numpy as np
 from numba import njit
@@ -95,11 +96,25 @@ def _run(seed, fvox, fgv, fax, fsg, ijk, alive_grid, F, vidg, w, v, cptr, cidx, 
                 continue
             W = cs * F[c, m] * w[m] / nper
             launched += W * nper
+            tot = 0.0
+            for q in range(cptr[m], cptr[m + 1]):
+                tot += F[c, cidx[q]] * w[cidx[q]]
             for _ in range(nper):
+                # anywhere in the white-matter voxel next to the face (as mpat.galerkin launches),
+                # heading m, and turned there before the first step
                 for k in range(3):
                     p[k] = ijk[c, k] + np.random.random()
-                p[a] = ijk[c, a] + (0.0 if fsg[f] > 0 else 1.0)
-                n, e = _walk(p, m, alive_grid, F, vidg, w, v, cptr, cidx, inv_zoom, smm, maxsteps, pv, pl)
+                if tot <= 0:
+                    continue
+                u = np.random.random() * tot
+                acc = 0.0
+                m1 = cidx[cptr[m + 1] - 1]
+                for q in range(cptr[m], cptr[m + 1]):
+                    acc += F[c, cidx[q]] * w[cidx[q]]
+                    if u < acc:
+                        m1 = cidx[q]
+                        break
+                n, e = _walk(p, m1, alive_grid, F, vidg, w, v, cptr, cidx, inv_zoom, smm, maxsteps, pv, pl)
                 if e >= 0 and tgt[e] != 0:
                     good += W
                     ends[g] += W

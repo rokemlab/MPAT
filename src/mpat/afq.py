@@ -159,6 +159,48 @@ def mni_box(box, bd, mapping, ref_img):
     return _on_grid(nib.Nifti1Image(np.asarray(warped, np.float32), ref_img.affine), ref_img, order=0) > 0
 
 
+WARP_THREADS = 8      # bundles whose template ROIs are warped at once (DIPY's warps release the GIL)
+
+
+def _warps_ahead(bd, names, mapping, ref_img, threads=None):
+    """``get(name)``: pyAFQ's ROIs of bundle ``name`` warped to the subject (bd.transform_rois),
+    the next bundles' warped meanwhile in a thread pool (up to ``threads``, default WARP_THREADS or
+    the CPUs, bundles ahead, in ``names``' order).  Falls back to one at a time if a warp in a
+    thread fails."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    n = max(1, min(threads or WARP_THREADS, os.cpu_count() or 1))
+    if n == 1 or len(names) < 2:
+        return lambda name: bd.transform_rois(name, mapping, ref_img)
+    pool = ThreadPoolExecutor(n, thread_name_prefix="roi-warp")
+    futs, pos = {}, {nm: i for i, nm in enumerate(names)}
+
+    def get(name):
+        i = pos[name]
+        for j in range(i, min(i + n, len(names))):
+            if names[j] not in futs:
+                futs[names[j]] = pool.submit(bd.transform_rois, names[j], mapping, ref_img)
+        try:
+            return futs.pop(name).result()
+        except Exception as e:      # noqa: BLE001
+            log.warning("%s: warping its ROIs in a thread failed (%s): warping them here", name, e)
+            return bd.transform_rois(name, mapping, ref_img)
+        finally:
+            if i == len(names) - 1:
+                pool.shutdown(wait=False, cancel_futures=True)
+    return get
+
+
+def behind_others(include, i, affine):
+    """Include ROI ``i`` cut to what lies behind (world y less than) every voxel of the other
+    include ROIs, and that y (mm)."""
+    m = np.asarray(include[i], bool)
+    wy = (np.indices(m.shape).reshape(3, -1).T @ np.asarray(affine)[1, :3] + np.asarray(affine)[1, 3]).reshape(m.shape)
+    back = min(float(wy[np.asarray(o, bool)].min()) for j, o in enumerate(include) if j != i and np.any(o))
+    return m & (wy < back), back
+
+
 def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_midline=(), fornix=True,
                       hypo_file=None, parc_file=None, ends_only=False):
     """MPAT bundle specs from pyAFQ's bundle dictionary and MPAT's rules (mpat.bundles): include /
@@ -206,12 +248,33 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
             log.info("MNI box %s: %d voxels on this grid", dict(b), int(boxes[key].sum()))
         return boxes[key]
 
-    for name in (names or list(bd)):
+    order = list(names or list(bd))
+    rois_of = _warps_ahead(bd, order, mapping, ref_img)
+    for name in order:
         r = rules(bd, name)
-        rois = bd.transform_rois(name, mapping, ref_img)
+        rois = rois_of(name)
         arr = lambda img: _on_grid(img, ref_img, order=0) > 0  # noqa: E731
         spec = dict(name=name, include=[seal_26(arr(m)) for m in rois.get("include", [])])
         spec["include"] += [box(b) for b in r["include_mni_boxes"]]
+        if r["keep_include"] is not None and spec["include"]:
+            keep = [i for i in r["keep_include"] if i < len(spec["include"])]
+            log.info("%s: of its %d include ROIs, only %s kept (its MPAT rule)", name, len(spec["include"]),
+                     ("number " if len(keep) == 1 else "numbers ") + ", ".join(str(i + 1) for i in keep))
+            spec["include"] = [spec["include"][i] for i in keep]
+        if r["drop_include"] and spec["include"]:
+            log.info("%s: its %d include ROI(s) left out (its MPAT rule)", name, len(spec["include"]))
+            spec["include"] = []
+        for i in r["behind_others"]:            # an include ROI cut to behind the others (world y)
+            inc = spec["include"]
+            if i >= len(inc) or len(inc) < 2:
+                continue
+            cut, back = behind_others(inc, i, ref_img.affine)
+            if cut.any():
+                log.info("%s: include ROI %d cut to behind the others (y < %.0f mm): %d of %d voxels", name, i + 1,
+                         back, int(cut.sum()), int(inc[i].sum()))
+                inc[i] = cut
+            else:
+                log.warning("%s: nothing of include ROI %d lies behind the others: kept as it is", name, i + 1)
         exc = [seal_26(arr(m)) for m in rois.get("exclude", [])]
         exc += [box(b) for b in r["exclude_mni_boxes"] if fornix or dict(b) != FORNIX_BOX_MNI]
         spec["exclude_rois"] = np.any(exc, axis=0) if exc else None      # without the hemisphere (for display)
@@ -362,6 +425,12 @@ def synthseg_parcellated(afq, path=None):
     (AFQ.nn.synthseg.run_synthseg, parc_cortex and parc_hypothalamus): read from ``path`` if
     it is there and complete, else run (once; several minutes on a CPU) and written there."""
     full = {"hypothalamus", "cortex"}
+    if path is not None and not Path(path).exists():       # another MPAT run's (mpat, mpat-galerkin, ...)
+        p = Path(path)
+        for other in sorted(p.parent.parent.glob(f"mpat*/{p.name}")):
+            if _has(nib.load(other), full):
+                log.info("SynthSeg with cortical parcels and hypothalamus: %s (another MPAT run's)", other)
+                return nib.load(other)
     if path is not None and Path(path).exists():
         img = nib.load(path)
         if _has(img, full):
@@ -448,7 +517,21 @@ def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midl
               ends_only=False):
     """bundle_specs_iter, writing each bundle's ROI masks as it goes: start / end, the include
     ROIs (labelled 1, 2, ... in pyAFQ's order) and the exclude ROIs (without the other
-    hemisphere, which cross_midline=False bundles exclude too)."""
+    hemisphere, which cross_midline=False bundles exclude too).  A mask a bundle no longer has
+    (an earlier run's, under other rules) is removed, so that pages do not show it.  Bundles that
+    a requested one's density is to be less of (MPAT rule ``subtract``) and that have no density
+    map in this folder yet are added to ``bundles``."""
+    if bundles:
+        from .bundles import rules
+
+        bd = afq.export("bundle_dict")
+        bundles = list(bundles)
+        for n in list(bundles):
+            for m in rules(bd, n)["subtract"]:
+                key = re.sub(r"[^A-Za-z0-9]", "", m)
+                if m not in bundles and not Path(f"{stem}_bundle-{key}_desc-density_map.nii.gz").exists():
+                    bundles.append(m)
+                    log.info("%s: %s added (its density is subtracted from %s's; none here yet)", m, m, n)
     for spec in bundle_specs_iter(afq, sh_img, transient, bundles, thalamus=thalamus, no_midline=no_midline,
                                   fornix=fornix,
                                   hypo_file=f"{stem}_model-synthseg2hypo_dseg.nii.gz",
@@ -456,49 +539,99 @@ def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midl
         b = f"{stem}_bundle-{re.sub(r'[^A-Za-z0-9]', '', spec['name'])}"
         save = lambda m, desc: nib.save(nib.Nifti1Image(np.asarray(m, np.uint8), sh_img.affine),  # noqa: E731
                                         f"{b}_desc-{desc}_mask.nii.gz")
+        stale = lambda desc: Path(f"{b}_desc-{desc}_mask.nii.gz").unlink(missing_ok=True)   # noqa: E731
         for k in ("start", "end"):
             if spec.get(k) is not None:
                 save(spec[k], k)
+            else:
+                stale(k)
         if spec["include"]:
             lab = np.zeros(transient.shape, np.uint8)
             for i, m in enumerate(spec["include"], 1):
                 lab[m & (lab == 0)] = i
             save(lab, "include")
+        else:
+            stale("include")
         exc = spec.pop("exclude_rois", None)
         if exc is not None:
             save(exc, "exclude")
+        else:
+            stale("exclude")
+        stale("gates")                    # mpat.gates.apply_gates writes this bundle's, if it has any
         yield spec
+
+
+def subtract_densities(afq, out, names):
+    """For each of ``names`` whose MPAT rule says ``subtract``: its density map less those bundles'
+    (as written in ``out``), floored at 0, written in its place.  Rough -- what pyAFQ does with
+    rules against another bundle (the vertical occipital fasciculus against the posterior
+    arcuate) -- and only the density map: its other maps and its row in the table are not."""
+    from .bundles import rules
+    from .core import bundle_files
+
+    bd = afq.export("bundle_dict")
+    files = bundle_files(out)
+    key = lambda n: re.sub(r"[^A-Za-z0-9]", "", n)       # noqa: E731
+    for name in names:
+        try:
+            minus = list(rules(bd, name)["subtract"])
+        except Exception:      # noqa: BLE001
+            continue
+        if not minus or key(name) not in files or files[key(name)].get("density") is None:
+            continue
+        img = nib.load(files[key(name)]["density"])
+        d = np.asarray(img.dataobj, np.float32)
+        before = float(d.sum())
+        for m in minus:
+            f = files.get(key(m), {}).get("density")
+            if f is None:
+                log.warning("%s: no density map of %s to subtract (not run here)", name, m)
+                continue
+            d = d - np.asarray(nib.load(f).dataobj, np.float32)
+        d = np.maximum(d, 0.0)
+        nib.save(nib.Nifti1Image(d, img.affine, img.header), files[key(name)]["density"])
+        log.info("%s: %s subtracted from its density, floored at 0: %.0f%% of it left", name, " and ".join(minus),
+                 100 * float(d.sum()) / max(before, 1e-300))
 
 
 def write_rois(afq, bundles=None, moments=False, synthseg_thalamus=True, no_midline=(), page=True,
                out_dir=None, fornix=True, ends_only=False):
-    """Write the ROI masks of a finished run's bundles (start / end / include / exclude) without
-    solving anything, and a viewer page showing them (bundles with no streamlines included).
+    """Write the bundles' ROI masks as the solves would use them -- start / end, include /
+    exclude, and the gates the include ROIs become (mpat.gates), with the ends cut or made --
+    without solving anything, and a viewer page showing them.  A bundle with no run outputs in
+    the folder gets an empty density map so that the page lists it (a run there overwrites it).
     Returns the page's path (or None)."""
     from .core import bundle_files
+    from .gates import apply_gates
     from .viewer import save_html
 
     sh_img = nib.load(afq.export(f"{afq.export('tracking_params')['odf_model'].lower()}_params"))
     transient, _, _ = tissue_labels(sh_img, nib.load(afq.export("pve_internal")), nib.load(afq.export("brain_mask")))
     out = mpat_dir(afq, moments, out_dir)
+    out.mkdir(parents=True, exist_ok=True)
     stem = str(out / Path(afq.kwargs["base_fname"]).name)
     done = bundle_files(out)
     names = list(bundles or afq.export("bundle_dict"))
-    run_names = [n for n in names if re.sub(r"[^A-Za-z0-9]", "", n) in done]
-    if len(run_names) < len(names):
-        log.warning("no run outputs for %s: their ROIs are not written",
-                    [n for n in names if n not in run_names])
     thal = _thalami_if_synthseg(afq, sh_img, synthseg_thalamus)
-    for spec in roi_specs(afq, sh_img, transient, stem, run_names, thal, no_midline, fornix,
-                          ends_only=ends_only):
-        log.info("%s: ROI masks written", spec["name"])
-    if not page or not run_names:
+    zooms = sh_img.header.get_zooms()[:3]
+    shown = []
+    for spec in roi_specs(afq, sh_img, transient, stem, names, thal, no_midline, fornix, ends_only=ends_only):
+        spec = apply_gates(spec, transient, zooms, stem, sh_img.affine)
+        key = re.sub(r"[^A-Za-z0-9]", "", spec["name"])
+        if key not in done:
+            nib.save(nib.Nifti1Image(np.zeros(transient.shape, np.float32), sh_img.affine),
+                     f"{stem}_bundle-{key}_desc-density_map.nii.gz")
+            log.info("%s: ROI masks and gates written (no run outputs here: an empty density map for the page)",
+                     spec["name"])
+        else:
+            log.info("%s: ROI masks and gates written", spec["name"])
+        shown.append(key)
+    if not page or not shown:
         return None
-    return save_html(f"{stem}_desc-mpat_rois.html", str(out),
-                     bundles=[re.sub(r"[^A-Za-z0-9]", "", n) for n in run_names], rois=True)
+    return save_html(f"{stem}_desc-mpat_rois.html", str(out), bundles=shown, rois=True)
 
 
-def write_viz(afq, bundles=None, moments=False, out_dir=None, rois=False, colormap=None):
+def write_viz(afq, bundles=None, moments=False, out_dir=None, rois=True, colormap=None):
     """Rewrite a finished run's figures (the collage and the viewer pages, as ``run(viz=True)``
     writes them) from its outputs on disk, solving nothing -- e.g. after a viewer update.
     The collage and the all-bundles page always show every bundle with outputs; ``bundles``
@@ -537,23 +670,24 @@ def bundles_on_disk(afq, out):
     return [n for n in order if n in done] + sorted(set(done) - set(order))
 
 
-def visualize(out, stem, bundles, fodf=None, t1=None, rois=False, colormap=None, all_bundles=None):
+def visualize(out, stem, bundles, fodf=None, t1=None, rois=False, colormap=None, all_bundles=None, collage=True):
     """The run's figures: a MIP collage of the bundles, a viewer page with all of them
     (densities and cores), and a page per bundle with its glyphs (and the fODF, if given);
     ``rois``: the pages also show each bundle's include / exclude ROIs.  ``colormap``: NiiVue
     colour map of the density on every page (default actc; e.g. "turbo", "hot"; "bundle": one
     hue per bundle).  ``all_bundles``: the
     bundles of the collage and the all-bundles page (default ``bundles``); per-bundle pages are
-    written for ``bundles``.
+    written for ``bundles``.  ``collage``: False leaves out the MIP collage (a --yeh-atlas run has its own
+    montage).
     Failures are logged, not raised: the bundles are already on disk."""
     from .collage import write_collage
     from .core import bundle_files
     from .viewer import save_html
 
     every = list(all_bundles or bundles)
-    jobs = [("collage", lambda: write_collage(out, f"{stem}_desc-mpat_collage.png", every, t1=t1)),
-            ("viewer", lambda: save_html(f"{stem}_desc-mpat_view.html", out, bundles=every, rois=rois,
-                                         colormap=colormap))]
+    jobs = [("collage", lambda: write_collage(out, f"{stem}_desc-mpat_collage.png", every, t1=t1))] if collage else []
+    jobs.append(("viewer", lambda: save_html(f"{stem}_desc-mpat_view.html", out, bundles=every, rois=rois,
+                                             colormap=colormap)))
     files = bundle_files(out)
     for b in bundles:
         if b in files:   # glyphs from 1e-2 of the peak (the slider can raise it); keeps pages small
@@ -712,11 +846,13 @@ def _bytes(x):
 
 
 def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angle=35.0, double_odf=True,
-        cores=True, viz=True, synthseg_thalamus=True, max_length=250.0, viz_rois=False,
+        cores=True, viz=True, synthseg_thalamus=True, max_length=250.0, viz_rois=True,
         no_midline=(), out_dir=None, verbose=False, fornix=True, flux=False,
         fixels=False, viz_colormap=None, ptt=False, step=1.0, stop_mass=None, fod_thresh=None,
         fod_power=None, curv_sigma=None, probe_radius=None, sift2=False, arbor=False,
-        arbor_branches=5, save_transitions=False, live=None, ends_only=False, movie=None):
+        arbor_branches=5, save_transitions=False, live=None, ends_only=False, movie=None,
+        yeh_atlas=None, yeh_tau=0.3, yeh_alpha=1.0, yeh_trust=0.1, flowlines=0, flowline_spacing=None,
+        flowline_continue_floor=1e-4, flowline_formats=("trk",)):
     """Segment pyAFQ's bundles with MPAT.
 
     afq         ``ParticipantAFQ`` or ``GroupAFQ`` (every participant in turn)
@@ -735,7 +871,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                 (densities and cores; both of every bundle in the output folder, so a run of
                 some bundles keeps the others), and one page per bundle with its visitation-ODF glyphs
                 and the fODF (mpat.viewer.save_html).  Pages load NiiVue from a CDN.
-    viz_rois    the viewer pages also show each bundle's include / exclude ROIs
+    viz_rois    the viewer pages also show each bundle's include / exclude ROIs and gates (default)
     viz_colormap  NiiVue colour map of the density on the per-bundle viewer pages (default
                 actc; e.g. "turbo", "hot"), the all-bundles page included ("bundle": one hue per bundle)
     no_midline  bundle names whose cross_midline=False is ignored (no other-hemisphere exclusion)
@@ -761,6 +897,9 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                 ROI that is the thalamus is replaced by SynthSeg's thalamus (see bundle_specs)
     ends_only   drop the bundles' include ROIs (waypoints); the optic radiations then end in the
                 LGN's eighth of the thalamus (bundle_specs_iter)
+    Every include ROI is a gate and the ends are cut to (or made on) the gates' outer sides
+    (mpat.gates.gate_spec): one avoid set per bundle, two end kinds (voxels in both the start and
+    the end ROI taken out of both), so 2 columns instead of 2^n x 2 or 3.
     movie       also write each bundle's solves as a video, <bundle>_desc-solves.mp4
                 (mpat.solvemovie): at most this many frames per solve (e.g. 40); not with live
     flux        also write each bundle's edge flux (mpat.fields): the expected streamline steps
@@ -789,6 +928,10 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     arbor       also extract and write 3-D multi-branch cross-section ridge arbors
                 (<stem>_bundle-<Name>_desc-arbor.{trx,json,tsv}) for each bundle.
     arbor_branches  maximum cortical endpoint branches per side for arbor extraction (default 5).
+    yeh_atlas   (maps folder, streamlines folder or None), or True / () to download them to ~/AFQ_data
+                the first time: instead of pyAFQ's bundles, one solve in the union of Yeh's HCP1065
+                tracts, split among them afterwards (mpat.yeh.split_chain); yeh_tau, yeh_alpha,
+                yeh_trust: as mpat.galerkin.run.  Not with fixels, arbor or sift2
     save_transitions  persist transition probabilities: False/None (default), "odx" (or True)
                 for <stem>_desc-transitions_dwimap.odx, "nifti" for 4-D NIfTI + codi/coasy maps,
                 or "both".
@@ -802,7 +945,9 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                   ptt=ptt, step=step, stop_mass=stop_mass, fod_thresh=fod_thresh, fod_power=fod_power,
                   curv_sigma=curv_sigma, probe_radius=probe_radius, sift2=sift2, arbor=arbor,
                   arbor_branches=arbor_branches, save_transitions=save_transitions, live=live,
-                  ends_only=ends_only, movie=movie)
+                  ends_only=ends_only, movie=movie, yeh_atlas=yeh_atlas, yeh_tau=yeh_tau, yeh_alpha=yeh_alpha,
+                  yeh_trust=yeh_trust, flowlines=flowlines, flowline_spacing=flowline_spacing,
+                  flowline_continue_floor=flowline_continue_floor, flowline_formats=flowline_formats)
         return {f"sub-{s}_ses-{t}": run(p, n_proc, max_mem, bundles, moments, tol, angle, double_odf, **kw,
                                         out_dir=out_dir and str(Path(out_dir) / f"sub-{s}" / f"ses-{t}"))
                 for s, t, p in zip(afq.valid_sub_list, afq.valid_ses_list, afq.pAFQ_list)}
@@ -823,11 +968,32 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     with clock("pyAFQ inputs"):
         thal = _thalami_if_synthseg(afq, sh_img, synthseg_thalamus)
 
+    yeh_run = yeh_atlas is not None and yeh_atlas is not False
+    if yeh_run:
+        from . import yeh
+
+        for what, on in (("fixels", fixels), ("arbor", arbor), ("sift2", sift2)):
+            if on:
+                log.warning("--yeh-atlas: %s not applied (the union and its split only)", what)
+        fixels = arbor = sift2 = False
+        maps_dir, trk_dir = (list(yeh_atlas) + [None, None])[:2] if not isinstance(yeh_atlas, bool) else (None, None)
+        if bundles:
+            log.warning("--yeh-atlas: one solve in the atlas's union; the bundle names are not used")
+        with clock("yeh atlas"):
+            yW, yunion, ynames = yeh.atlas_for(afq, maps_dir, trk_dir, sh_img, str(out / "yeh_atlas"), tau=yeh_tau)
+
     def specs():
+        if yeh_run:
+            yield yeh.union_spec(transient, yunion)
+            return
         # each bundle's ROIs warped just before its group is solved, its ROI masks written then
         # (the solve keeps what it needs, so the ROIs can go)
-        yield from roi_specs(afq, sh_img, transient, stem, bundles, thal, no_midline, fornix,
-                             ends_only=ends_only)
+        for spec in roi_specs(afq, sh_img, transient, stem, bundles, thal, no_midline, fornix,
+                              ends_only=ends_only):
+            from .gates import apply_gates      # include ROIs as gates, ends on their outer sides: no avoid sets
+
+            spec = apply_gates(spec, transient, sh_img.header.get_zooms()[:3], stem, sh_img.affine)
+            yield spec
 
     cfg = ChainConfig(
         angle=angle,
@@ -845,6 +1011,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     with clock("chain build / cache"):
         chain = Chain.build(sh, sh_img.header.get_zooms()[:3], transient, absorb, cfg,
                             cache=f"{stem}_desc-chain_cache.npz")
+    chain.currents = bool(flowlines)            # each bundle's current (BundleResult.current): mpat.flowlines
     with clock("pyAFQ inputs"):
         seeds = np.argwhere((_on_grid(nib.load(afq.export("wm_gm_interface")), sh_img, 0) > 0) & transient)
     t_ol = time.perf_counter()
@@ -926,7 +1093,18 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
 
         movies = ChainMovies(chain, sh_img.affine, transient, frames=int(movie))
 
-    def write(res):
+    ytracts = []
+
+    def on_result(res):
+        write(res)
+        if yeh_run:             # the union's split: each tract written as any bundle
+            with clock("yeh split"):
+                for t, r in yeh.split_chain(res, chain, sh_rows, yW, ynames, atlas_dir=str(out / "yeh_atlas"),
+                                            alpha=yeh_alpha, kappa=yeh_trust).items():
+                    write(r, movie=False)
+                    ytracts.append(t)
+
+    def write(res, movie=True):
         name = re.sub(r"[^A-Za-z0-9]", "", res.name)
         b = f"{stem}_bundle-{name}"
         sp = np.zeros(chain.shape, np.float32)
@@ -950,6 +1128,22 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             maps["coherence"] = (chain.to_volume(qb.flux_coherence_t), "map")
             maps["keff"] = (chain.to_volume(qb.branching_k_eff_t), "map")
             res.info["quantification"] = qb.summary
+        if res.current is not None and flowlines:
+            # up to N streamlines along the bundle's current, spread evenly, weighted to its density (mpat.flowlines)
+            from .flowlines import flowlines as _flowlines
+
+            zooms = np.asarray(sh_img.header.get_zooms()[:3], np.float64)
+            cur = np.zeros(chain.shape + (3,), np.float32)
+            cur[tuple((np.stack(np.unravel_index(chain.t_lin, chain.pshape), 1) - 1).T)] = res.current * zooms
+            maps["current"] = (cur, "dwimap")
+            sm, em = (np.asarray(m, bool) for m in (res.start_mask, res.end_mask))
+            launch, target = (sm, em) if res.info.get("current_toward") == "end" else (em, sm)
+            with clock("flowlines"):
+                _flowlines(dict(density=maps["density"][0], current=cur, launch=launch, target=target), zooms,
+                           sh_img.affine, b, n=int(flowlines), save_fields=False,
+                           spacing=flowline_spacing, continue_floor=flowline_continue_floor,
+                           formats=tuple(flowline_formats))
+            res.current = None
         res.start_mask = None
         res.end_mask = None
         if res.fields is not None:
@@ -963,7 +1157,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             res.fields = None
         for desc, (vol, suffix) in maps.items():
             nib.save(nib.Nifti1Image(vol, sh_img.affine), f"{b}_desc-{desc}_{suffix}.nii.gz")
-        if movies is not None:
+        if movies is not None and movie:
             with clock("videos"):
                 movies.finish(res.name, maps["density"][0], f"{b}_desc-solves.mp4")
         with open(f"{b}_desc-summary.json", "w") as fh:
@@ -1007,7 +1201,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                  "ssh -L %d:localhost:%d <this machine>)", view.url, view.port, view.port)
     interrupted = False
     try:
-        results = segment_bundles(chain, specs(), launches, tol=tol, max_mem=budget, on_result=write,
+        results = segment_bundles(chain, specs(), launches, tol=tol, max_mem=budget, on_result=on_result,
                                   on_trapped=trapped, verbose=verbose, clock=clock, keep_fields=flux,
                                   on_progress=view.update if view is not None else None,
                                   on_step=movies)
@@ -1028,10 +1222,14 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             write_fixels(chain, sh, results, launches, f"{stem}_desc-mpat_fixels", sh_img.affine, tol, budget,
                          on_trapped=trapped, lobes=lobes, whole=whole)
     write_table(stem, rows)
+    if rows and not yeh_run:
+        with clock("subtractions"):
+            subtract_densities(afq, out, list(results))
+    ykeys = [re.sub(r"[^A-Za-z0-9]", "", t) for t in ytracts]
     if cores and rows:
         from .core import write_cores
         with clock("cores"):
-            write_cores(out)
+            write_cores(out, only=set(ykeys) if yeh_run else None)
     if arbor:
         from .branches import write_arbors
         with clock("arbors"):
@@ -1042,8 +1240,18 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             t1 = afq.export("t1_masked")
         except Exception:  # noqa: BLE001 -- the collage falls back to the tissue labels
             t1 = None
-        visualize(out, stem, [re.sub(r"[^A-Za-z0-9]", "", n) for n in results], sh_path, t1=t1, rois=viz_rois,
-                  colormap=viz_colormap, all_bundles=bundles_on_disk(afq, out))
+        if yeh_run and ykeys:            # the tracts (the union is their sum): the montage and the pages
+            from .yeh_montage import montages
+
+            try:
+                log.info("montages: %s", ", ".join(montages(stem, ytracts, t1=t1, fallback=sh_path)))
+            except Exception as err:  # noqa: BLE001
+                log.warning("montage not written: %s", err)
+            visualize(out, stem, ykeys, sh_path, t1=t1, rois=False, colormap=viz_colormap, all_bundles=ykeys,
+                      collage=False)
+        else:
+            visualize(out, stem, [re.sub(r"[^A-Za-z0-9]", "", n) for n in results], sh_path, t1=t1, rois=viz_rois,
+                      colormap=viz_colormap, all_bundles=bundles_on_disk(afq, out))
         clock.add("viz", time.perf_counter() - t_viz)
     clock.report("MPAT time per stage", time.time() - t0)
     log.info("MPAT: %d bundles in %.0fs -> %s", len(results), time.time() - t0, out)

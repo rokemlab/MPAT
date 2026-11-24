@@ -113,6 +113,48 @@ def test_monte_carlo():
     assert np.abs(r.density - dens).sum() / dens.sum() < 0.08
 
 
+def test_launch_from_one_end():
+    """Walkers launched from one end only, and only in some directions: the both-ways bundle is
+    the sum of the two one-way bundles, and the ungated one-way bundle the sum of the two
+    opposite half-spaces of launch directions."""
+    sh, wm, absorb, spec = _tube()
+    m = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, CFG, device=DEV)
+    both = m.bundle(spec)
+    one = {e: m.bundle({**spec, "launch": spec[e]}) for e in ("start", "end")}
+    for r in one.values():
+        assert r.info["n_solves"] == 2 and r.info["transport_identity"] < 1e-5
+        assert abs(r.info["endpoint_mass_check"] - 1) < 1e-5
+    ex = [r.info["expected_bundle_streamlines"] for r in (both, one["start"], one["end"])]
+    assert np.isclose(ex[0], ex[1] + ex[2], rtol=1e-5) and np.isclose(ex[1], ex[2], rtol=1e-3)
+    assert np.allclose(both.density, one["start"].density + one["end"].density, rtol=1e-4, atol=1e-6)
+    assert np.isclose(both.info["launched_walkers"],
+                      one["start"].info["launched_walkers"] + one["end"].info["launched_walkers"], rtol=1e-6)
+    v = np.array([0.3, 1.0, 0.07])                    # no sphere direction exactly perpendicular
+    half = [m.bundle({**spec, "launch": spec["end"], "launch_dir": s * v}) for s in (1, -1)]
+    assert m.launch_dir == (0.0, 0.0, 0.0)
+    assert np.isclose(sum(h.info["expected_bundle_streamlines"] for h in half), ex[2], rtol=1e-5)
+    assert np.allclose(half[0].density + half[1].density, one["end"].density, rtol=1e-4, atol=1e-6)
+    assert np.isclose(sum(h.info["launched_walkers"] for h in half), one["end"].info["launched_walkers"], rtol=1e-6)
+    # the end's walkers enter the tube heading -x: none along +v (v.x > 0), all along -v
+    assert half[0].info["expected_bundle_streamlines"] == 0 and half[0].info["launched_walkers"] == 0
+    assert np.isclose(half[1].info["expected_bundle_streamlines"], ex[2], rtol=1e-6)
+
+
+def test_curvature_steering():
+    """Steering keeps the solves exact (the forward and backward are each other's transpose) and
+    leaves a straight tube's bundle as it was (no bend to steer by)."""
+    import dataclasses
+
+    sh, wm, absorb, spec = _tube()
+    cfg = dataclasses.replace(CFG, points=3)
+    plain = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV).bundle(spec)
+    st = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, dataclasses.replace(cfg, steer=1.0), device=DEV).bundle(spec)
+    assert st.info["transport_identity"] < 1e-5 and abs(st.info["endpoint_mass_check"] - 1) < 1e-5
+    assert np.isclose(st.info["expected_bundle_streamlines"], plain.info["expected_bundle_streamlines"], rtol=1e-3)
+    with pytest.raises(ValueError, match="points"):
+        Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, dataclasses.replace(CFG, steer=1.0), device=DEV)
+
+
 def test_include_and_exclude():
     """An include ROI every bundle walker crosses changes nothing (inclusion-exclusion: the
     walkers avoiding it are none); one beside the tube leaves no bundle; an exclude ROI takes
@@ -191,21 +233,83 @@ def test_bundle_domain():
 
 
 def test_solve_movie(tmp_path):
-    """--galerkin-movie: each solve recorded (forward: walkers; backward: their chance of
-    ending well) and written as an .mp4."""
+    """--movie: per end kind its forward then its backward (one after the other: the same bundle as
+    without the movie), drawn together step by step -- the walkers, the probability of reaching the
+    other end, and the bundle so far, which is the bundle itself at the last step -- then the bundle
+    held under the last forward and backward; written as an .mp4."""
     pytest.importorskip("imageio_ffmpeg")
     from mpat.solvemovie import SolveMovie
 
     sh, wm, absorb, spec = _tube()
     m = Bundles(sh, (2.0, 2.0, 2.0), wm, absorb, CFG, device=DEV)
+    ref = m.bundle(spec)
     path = tmp_path / "tube_desc-solves.mp4"
     m.movie = SolveMovie("tube", str(path), np.eye(4), wm, frames=6)
+    m.movie.pair = True                     # as run() sets it without --live
     r = m.bundle(spec)
-    kinds = [k for k, _, _ in m.movie.done]
-    assert kinds.count("forward") <= 2 * 6 and kinds.count("backward") <= 2 * 6
-    assert "forward" in kinds and "backward" in kinds
+    assert np.allclose(r.density, ref.density)
+    rows = [[k for k, _ in rw] for _, rw in m.movie.done]
+    assert rows and all(rw == ["forward", "backward", "sofar"] for rw in rows)
+    last = dict(m.movie.done[-1][1])["sofar"]
+    full = m.movie._mips(r.density)
+    assert all(np.allclose(a, b, rtol=1e-4, atol=1e-6 * float(b.max())) for a, b in zip(last, full))
     m.movie.density(r.density)
+    assert [k for k, _ in m.movie.done[-1][1]] == ["forward", "backward", "density"]
     assert m.movie.write() == str(path) and path.stat().st_size > 1000
+    # an end's probability is never drawn without the bundle so far beneath it
+    m.movie = SolveMovie("tube", None, np.eye(4), wm, frames=6)
+    m.movie.begin("backward", "b")
+    m.movie.add(1, np.ones(wm.shape))
+    m.movie.end()
+    assert not m.movie.done
+
+
+class _View:
+    """A stand-in for mpat.live.LiveView: draws every update."""
+
+    def __init__(self):
+        self.seen = []
+
+    def update(self, sol):
+        self.seen.append((sol.pair, sol.steps, sol.done, sol.progress, sol.volume(0).copy(), sol.expected(0)))
+
+
+def test_interleaved():
+    """Each forward and its backward a step of each in turn (the live view, the movie): the same
+    bundle as one after the other, here with an include ROI (two avoid sets, four pairs); the live
+    view gets the bundle so far at every step, the last step of the last pair the bundle itself,
+    and the movie three rows a frame."""
+    pytest.importorskip("imageio_ffmpeg")
+    from mpat.solvemovie import SolveMovie
+
+    sh, wm, absorb, spec = _tube()
+    slab = np.zeros(wm.shape, bool)
+    slab[10] = True
+    spec = {**spec, "include": [slab]}
+    m = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, CFG, device=DEV)
+    base = m.bundle(spec)
+    m.interleave, m.live_view = True, _View()
+    m.movie = SolveMovie("tube", None, np.eye(4), wm, frames=6)
+    r = m.bundle(spec)
+    assert r.info["interleaved"] and r.info["n_solves"] == base.info["n_solves"] == 8
+    for a, b in ((r.density, base.density), (r.endpoints, base.endpoints), (r.seed_prob, base.seed_prob)):
+        assert np.allclose(a, b, rtol=1e-5, atol=1e-6 * b.max())
+    assert np.isclose(r.info["expected_bundle_streamlines"], base.info["expected_bundle_streamlines"], rtol=1e-6)
+    assert [s["forward"]["steps"] for s in r.info["solves"]] == [s["forward"]["steps"] for s in base.info["solves"]]
+    assert [s["backward"]["steps"] for s in r.info["solves"]] == [s["forward"]["steps"] for s in r.info["solves"]]
+    seen = m.live_view.seen
+    assert seen[-1][2] and np.array_equal(seen[-1][4], r.density) and seen[-1][3] == 1.0
+    mid = [s for s in seen if not s[2]]
+    assert len(mid) == sum(s["forward"]["steps"] for s in r.info["solves"])
+    assert {s[0] for s in mid} == {0, 1, 2, 3} and all(v.min() >= 0 for *_, v, _ in mid)
+    assert np.all(np.diff([s[3] for s in mid]) >= -1e-12) and mid[0][3] == 0 < mid[-1][3] <= 1
+    # the last step of the last pair: forward and backward complete -- the bundle
+    assert np.allclose(mid[-1][4], r.density, rtol=1e-4, atol=1e-6 * r.density.max())
+    assert np.isclose(mid[-1][5], r.info["expected_bundle_streamlines"], rtol=1e-5)
+    m.movie.density(r.density)
+    rows = [[k for k, _ in rw] for _, rw in m.movie.done]
+    assert all(k in (["forward", "backward", "sofar"], ["forward", "backward", "density"]) for k in rows)
+    assert rows[-1] == ["forward", "backward", "density"] and rows.count(["forward", "backward", "sofar"]) <= 4 * 6
 
 
 def test_bin_fodf():

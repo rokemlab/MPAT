@@ -270,6 +270,8 @@ class BundleResult:
     flux26: np.ndarray = None        # (Nt, 26) expected steps to each of 26 neighbours (when ncomp == 1)
     start_mask: np.ndarray = None    # optional start ROI mask on the chain grid
     end_mask: np.ndarray = None      # optional end ROI mask on the chain grid
+    current: np.ndarray = None       # (Nt, 3) net bundle-streamline steps, launch end -> target end
+    #                                  (voxel axes; chain.currents and two end kinds: mpat.flowlines)
 
 
 @dataclass
@@ -549,9 +551,23 @@ def _bundle_results(chain, plans, L, group, S, beta, starts, tol, info_b, info_f
             K.stencil_flux(chain.Q_ptr, chain.Q_slot, chain.Q_w, chain.tmpl_n, chain.tmpl_b, chain.nbr_t,
                            chain.nb, S_p, beta_p, p.signs[p.xcol], f26)
             flux26 = np.clip(f26, 0, None).astype(np.float32)
+        current = None
+        if chain.ncomp == 1 and getattr(chain, "currents", False) and p.nK == 2:
+            # the bundle's current (mpat.flowlines): the halves ending in the target end (the larger)
+            # step toward it, those ending in the launch end away from it -- their edge flux with
+            # the launch end's columns negated, summed over the 26 neighbours' offsets
+            target = int(np.argmax(p.absw[:, :p.nK].sum(0)))
+            ks = np.where(p.kcol == target, 1.0, -1.0)
+            from .geometry import OFFSETS
+
+            K.stencil_flux(chain.Q_ptr, chain.Q_slot, chain.Q_w, chain.tmpl_n, chain.tmpl_b, chain.nbr_t,
+                           chain.nb, S_p, beta_p, p.signs[p.xcol] * ks, f26)
+            current = (f26 @ OFFSETS.astype(np.float64)).astype(np.float32)
+            if p.start_mask is not None and p.end_mask is not None:
+                info["current_toward"] = ("start", "end")[target]
         res = BundleResult(p.name, L.seeds, np.clip(seed_prob, 0, None), np.clip(density, 0, None),
                            np.clip(endpoints, 0, None), info, np.clip(dcls, 0, None).astype(np.float32),
-                           flux26=flux26, start_mask=p.start_mask, end_mask=p.end_mask)
+                           flux26=flux26, start_mask=p.start_mask, end_mask=p.end_mask, current=current)
         if launch is not None:
             from .fields import BundleFields
 

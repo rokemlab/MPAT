@@ -15,6 +15,12 @@ Rules (``RULE_DEFAULTS`` hold for every bundle that does not set them):
     exclude_mni_boxes  extra exclusion ROIs, MNI boxes {x: (lo, hi), y: ..., z: ...} in mm,
                        warped with pyAFQ's mapping
     include_mni_boxes  the same, as inclusion ROIs
+    drop_include  leave pyAFQ's include ROIs out (the bundle by its ends and exclusions alone)
+    behind_others  include ROIs (their places in pyAFQ's list, from 0) cut to what lies behind
+                   (posterior to: world y less than) all of the bundle's other include ROIs
+    keep_include  only these of pyAFQ's include ROIs (their places in its list, from 0)
+    subtract  bundles whose density is subtracted from this one's once all are solved, floored
+              at 0 (mpat.afq.subtract_densities)
     start_synthseg     start / end ROIs as SynthSeg labels of the subject (AFQ.nn.synthseg
     end_synthseg       SynthSegLabels names or values); they replace any template start / end
     synthseg_tol_mm    how far start / end ROIs given as SynthSeg labels are grown, mm (None: pyAFQ's
@@ -30,7 +36,7 @@ is excluded (images must be oriented so that the midline is x = 0).
 the hippocampal cingulum and the fornix (MPAT only: its ends are SynthSeg labels, which
 pyAFQ's segmentation does not read; ``fornix=False`` leaves it out; pyafq_bd(bd) gives the
 dictionary pyAFQ's own recognition accepts).  ``mpat_bd(synthseg_cst=True)`` (``--synthseg-cst``)
-swaps pyAFQ's corticospinal tracts for ones defined by SynthSeg endpoints only
+swaps pyAFQ's corticospinal tracts' endpoints for SynthSeg's, keeping pyAFQ's waypoints
 (synthseg_cst_bd).
 """
 from __future__ import annotations
@@ -38,21 +44,42 @@ from __future__ import annotations
 # The fornix and septum pellucidum on the midline, under the corpus callosum and over the
 # thalami, from the fornix's columns (in front of the thalami) back along its body (MNI mm).
 FORNIX_BOX_MNI = dict(x=(-3.0, 3.0), y=(-28.0, 15.0), z=(-5.0, 22.0))
-# The fornix's body alone: on the midline over the thalami, behind the columns.  The fornix's
-# waypoint.  FORNIX_BOX_MNI reaches down to the roof of the hypothalamus, so a walker going
-# straight across from the hippocampal head to the hypothalamus (the short way, under the
-# thalamus) touched it; the body is only reached the long way, up the crus behind the
-# thalamus and forward over it, as the fornix runs.
-FORNIX_BODY_MNI = dict(x=(-4.0, 4.0), y=(-25.0, -5.0), z=(8.0, 22.0))
+# The fornix's waypoint: a coronal plane through its body, on the midline over the thalami,
+# behind the columns.  FORNIX_BOX_MNI reaches down to the roof of the hypothalamus, so a walker
+# going straight across from the hippocampal head to the hypothalamus (the short way, under the
+# thalamus) touched it; the body is only reached the long way, up the crus behind the thalamus
+# and forward over it, as the fornix runs.  A plane across the body (y = -15 mm), not a box
+# around it: the fornix runs through the body from back to front, so as a gate (mpat.gates) the
+# plane is the wall it crosses and the body's cross-section the hole.  (A box, thinnest across
+# the midline, made a sagittal wall the fornix never crosses.)
+FORNIX_BODY_MNI = dict(x=(-4.0, 4.0), y=(-16.0, -14.0), z=(8.0, 22.0))
 
 RULE_DEFAULTS = dict(exclude_mni_boxes=(), include_mni_boxes=(), start_synthseg=None,
-                     end_synthseg=None, synthseg_tol_mm=None, thalamus="synthseg")
+                     end_synthseg=None, synthseg_tol_mm=None, thalamus="synthseg", drop_include=False,
+                     subtract=(), behind_others=(), keep_include=None)
+
+# SynthSeg's (Desikan-Killiany) temporal lobe, as FreeSurfer's lobes group it
+SYNTHSEG_TEMPORAL = ("SUPERIORTEMPORAL", "MIDDLETEMPORAL", "INFERIORTEMPORAL", "TRANSVERSETEMPORAL", "BANKSSTS",
+                     "TEMPORALPOLE", "FUSIFORM", "ENTORHINAL", "PARAHIPPOCAMPAL")
 
 MPAT_RULES = {
     # walkers otherwise reach the thalamus along the fornix on the midline; the real ATR runs
     # lateral to the ventricles
     "Left Anterior Thalamic": dict(exclude_mni_boxes=[FORNIX_BOX_MNI]),
     "Right Anterior Thalamic": dict(exclude_mni_boxes=[FORNIX_BOX_MNI]),
+    # the temporal callosal fibres from temporal lobe to temporal lobe: SynthSeg's temporal cortex
+    # as the ends (pyAFQ's order runs right -> midline -> left: the right is the start), not grown,
+    # and of the waypoints only the midsagittal one (the 2nd) -- the temporal waypoints, as gates,
+    # bent the walls oddly
+    "Callosum Temporal": dict(start_synthseg=[f"CTX_RH_{p}" for p in SYNTHSEG_TEMPORAL],
+                              end_synthseg=[f"CTX_LH_{p}" for p in SYNTHSEG_TEMPORAL], synthseg_tol_mm=0.0,
+                              keep_include=[1]),
+    # the vertical occipital fasciculus by its ends alone, less the posterior arcuate's and the
+    # temporo-parietal tract's densities (floored at 0) -- roughly what pyAFQ's rule against the
+    # posterior arcuate does
+    "Left Vertical Occipital": dict(drop_include=True, subtract=["Left Posterior Arcuate", "Left Temporo-parietal"]),
+    "Right Vertical Occipital": dict(drop_include=True,
+                                     subtract=["Right Posterior Arcuate", "Right Temporo-parietal"]),
 }
 
 
@@ -141,24 +168,33 @@ def synthseg_cst_labels(side):
     return [f"CTX_{h}_{p}" for p in SYNTHSEG_CST_CORTEX], ["BRAIN_STEM"]
 
 
-def synthseg_cst_bd(resample_to=None):
-    """The corticospinal tracts from SynthSeg endpoints only (no waypoints): each side's
-    precentral, paracentral and postcentral cortex to the brainstem (synthseg_cst_labels), kept to its own
-    hemisphere as pyAFQ's CST is.  The labels are used as they
-    are (synthseg_tol_mm 0), not grown by pyAFQ's 4 mm dist_to_atlas: they are the subject's
-    own, with no registration error to allow for.  Named as pyAFQ's CSTs, so
-    they replace them in a dictionary.  The cortical parcels come from rerunning SynthSeg with
-    its parcellation (mpat.afq.synthseg_parcellated); pyAFQ's own recognition reads them as
-    subject-space masks (mpat.afq.synthseg_cst_for_pyafq)."""
+def synthseg_cst_bd(resample_to=None, waypoints=True):
+    """The corticospinal tracts with SynthSeg endpoints: each side's precentral, paracentral and
+    postcentral cortex to the brainstem (synthseg_cst_labels), kept to its own hemisphere as pyAFQ's
+    CST is.  ``waypoints`` (default): with pyAFQ's own include and exclude ROIs (and probability
+    map) too -- cheap as gates (mpat.gates); False: endpoints only.  The labels are used as they are
+    (synthseg_tol_mm 0), not grown by pyAFQ's 4 mm dist_to_atlas: they are the subject's own, with
+    no registration error to allow for.  Named as pyAFQ's CSTs, so they replace them in a
+    dictionary.  The cortical parcels come from rerunning SynthSeg with its parcellation
+    (mpat.afq.synthseg_parcellated); pyAFQ's own recognition reads them as subject-space masks
+    (mpat.afq.synthseg_cst_for_pyafq, endpoints only)."""
     import AFQ.api.bundle_dict as abd
 
-    out = {}
-    for side in ("Left", "Right"):
+    names = [f"{side} Corticospinal" for side in ("Left", "Right")]
+    if waypoints:                           # pyAFQ's own CST entries, their ends swapped for SynthSeg's
+        bd = abd.default_bd()[names]
+        if resample_to is not None:
+            bd.resample_to = resample_to
+    else:
+        kw = {} if resample_to is None else dict(resample_to=resample_to)
+        bd = abd.BundleDict({n: dict(cross_midline=False) for n in names}, **kw)
+    for side, name in zip(("Left", "Right"), names):
         start, end = synthseg_cst_labels(side)
-        out[f"{side} Corticospinal"] = dict(cross_midline=False, mpat=dict(start_synthseg=start, end_synthseg=end,
-                                                                            synthseg_tol_mm=0.0))
-    kw = {} if resample_to is None else dict(resample_to=resample_to)
-    return abd.BundleDict(out, **kw)
+        entry = bd._dict[name]
+        for k in ("start", "end"):
+            entry.pop(k, None)
+        entry.update(cross_midline=False, mpat=dict(start_synthseg=start, end_synthseg=end, synthseg_tol_mm=0.0))
+    return bd
 
 
 def mpat_bd(fornix=True, synthseg_cst=False):

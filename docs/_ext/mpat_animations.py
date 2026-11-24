@@ -83,7 +83,10 @@ def render_all(app):
             if not f.exists():
                 f.write_bytes(BLANK_PNG)
         return
-    shared = _digest([adir / "phantom.py", adir / "_render.py", *sorted(pkg.glob("*.py"))])
+    helpers = sorted(p for p in adir.glob("*.py") if not p.stem.startswith(("anim_", "fig_")))
+    tests = pkg.parents[1] / "tests"        # the Galerkin page's phantoms and Monte Carlo
+    shared = _digest([*helpers, *sorted(pkg.glob("*.py")),
+                      *[f for f in (tests / "phantoms.py", tests / "galerkin_mc.py") if f.exists()]])
     hfile = out / ".hashes.json"
     hashes = json.loads(hfile.read_text()) if hfile.exists() else {}
     ext = "gif" if mode == "gif" else "mp4"

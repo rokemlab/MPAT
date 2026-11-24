@@ -45,7 +45,7 @@ HAZE = 3             # of 255: the least opacity of a drawn level (NiiVue skips 
 HAZE_FROM = (0.1, 0.25)   # ... reached over these levels: below them the colours are near black
 
 
-def colormap(name="magma", alpha=1.0, gamma=6.0):
+def colormap(name="magma", alpha=1.0, gamma=1.0):
     """A NiiVue colour map (R, G, B, A, I node lists): matplotlib's ``name``, with the opacity
     of each voxel a ray crosses rising from 0 at the bottom of the scale to ``alpha`` at the
     top as level ** ``gamma``.  A steep rise (large ``gamma``) keeps the wide, faint outskirts
@@ -89,7 +89,7 @@ class LiveView:
     """
 
     def __init__(self, shape, affine, port=8765, host="127.0.0.1", floor=1e-3, interval=0.5, share=0.2,
-                 title="", cmap="magma", alpha=1.0, gamma=6.0, niivue_js=None):
+                 title="", cmap="magma", alpha=1.0, gamma=1.0, niivue_js=None):
         self.shape, self.affine = tuple(int(s) for s in shape), np.asarray(affine, float)
         self.floor, self.interval, self.share = float(floor), float(interval), float(share)
         self.title, self.niivue_js = title, niivue_js

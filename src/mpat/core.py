@@ -246,7 +246,7 @@ def write_core(core, prefix, ref, extra=None):
 
 
 def bundle_files(folder):
-    """{bundle: {prefix, density, endpoints, start, end, include, exclude, odf}} for the MPAT outputs under
+    """{bundle: {prefix, density, endpoints, start, end, include, exclude, gates, odf}} for the MPAT outputs under
     ``folder`` (None where a file is missing)."""
     out = {}
     for f in sorted(glob.glob(op.join(folder, "**", "*_desc-density_map.nii.gz"), recursive=True)):
@@ -259,14 +259,15 @@ def bundle_files(folder):
                                qharmonic=get("qharmonic_map"), coherence=get("coherence_map"),
                                keff=get("keff_map"), endpoints=get("endpoints_map"),
                                start=get("start_mask"), end=get("end_mask"), include=get("include_mask"),
-                               exclude=get("exclude_mask"), odf=get("visitodf_dwimap"))
+                               exclude=get("exclude_mask"), gates=get("gates_mask"), odf=get("visitodf_dwimap"))
     return out
 
 
-def write_cores(folder, n_nodes=100, anchor="centroid"):
-    """Compute and save the core of every bundle under ``folder`` (MPAT outputs)."""
+def write_cores(folder, n_nodes=100, anchor="centroid", only=None):
+    """Compute and save the core of every bundle under ``folder`` (MPAT outputs); ``only``: just
+    these bundles (names as bundle_files gives them)."""
     for name, f in bundle_files(folder).items():
-        if f["endpoints"] is None:
+        if f["endpoints"] is None or (only is not None and name not in only):
             continue
         img = nib.load(f["density"])
         load = lambda k: (np.asarray(nib.load(f[k]).dataobj) > 0) if f[k] else None  # noqa: E731

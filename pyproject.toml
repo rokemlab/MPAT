@@ -21,6 +21,7 @@ viewer = ["ipyniivue>=2.4"]
 gpu = ["warp-lang>=1.9"]
 test = ["pytest>=8"]
 docs = [
+    "warp-lang>=1.9",          # the Galerkin page's solves (on the CPU without a GPU)
     "sphinx>=7.3", "myst-parser>=3", "pydata-sphinx-theme>=0.15", "sphinx-design",
     "sphinx-copybutton", "sphinxcontrib-bibtex", "sphinxcontrib-programoutput",
     "matplotlib>=3.8", "imageio-ffmpeg",

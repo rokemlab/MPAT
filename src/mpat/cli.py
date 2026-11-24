@@ -31,7 +31,9 @@ def main(argv=None):
                    help="show the bundles in 3-D as they are solved, on a web page served from this "
                         "process (default port 8765, or the next free one): open the address it logs; "
                         "from another machine, forward the port first (ssh -L PORT:localhost:PORT host). "
-                        "The backward and forward solves then advance together; same results")
+                        "The backward and forward solves then advance together; same results.  With "
+                        "--galerkin: bundles from launches only (not --galerkin-seed-mask), until walkers, "
+                        "no pruning")
     p.add_argument("--gpu", nargs="?", const="cuda", default=None, metavar="DEVICE",
                    help="--galerkin: the CUDA device (default the first; e.g. cuda:1). MPAT's chain "
                         "solves run on the CPU")
@@ -65,9 +67,44 @@ def main(argv=None):
                         "(default): from every voxel, grey matter too, as DIPY's trackers; wm: from the white "
                         "matter's voxels; off: every bin of a voxel has the voxel's fODF.  One bin per voxel: its "
                         "fODF either way")
-    p.add_argument("--galerkin-points", type=int, default=0, metavar="N",
+    p.add_argument("--yeh-atlas", nargs="*", metavar="DIR",
+                   help="instead of pyAFQ's bundles, one solve (Galerkin's or the chain's) in the union of Yeh's HCP1065 tracts, split "
+                        "among them afterwards (mpat.yeh).  No folders: Yeh's release is downloaded the first time to "
+                        "~/AFQ_data (hcp1065_prob_coverage_nifti, hcp1065_avg_tracts_trk); or MAPS (the tracts' "
+                        "probability maps, NIfTI) and optionally TRK (the atlas streamlines: each tract's directions).  "
+                        "The atlas is moved by pyAFQ's registration and cached in <out>/yeh_atlas")
+    p.add_argument("--yeh-tau", type=float, default=0.3,
+                   help="--yeh-atlas: probability above which a tract's membership is 1 (gliding to 0 below)")
+    p.add_argument("--yeh-alpha", type=float, default=1.0,
+                   help="--yeh-atlas: the split's sharpness: shares w_t^alpha / sum (large: nearest tract)")
+    p.add_argument("--yeh-trust", type=float, default=0.1,
+                   help="--yeh-atlas: the split trusts a tract's atlas direction fully where its streamlines' support "
+                        "reaches this x its typical dense support, not at all where there are none")
+    p.add_argument("--flowlines", "--galerkin-flowlines", dest="flowlines", nargs="?", type=int, const=100000,
+                   default=0, metavar="N",
+                   help="experimental: per bundle, up to N streamlines (default 100000) along its current -- the net "
+                        "flow of its walkers from one end to the other -- seeded evenly over the bundle (where the "
+                        "fewest lines have been), each weighted so that together they reproduce its density map "
+                        "(the .trk's per-streamline 'weight'): <bundle>_desc-currentlines_tractography.trk, the "
+                        "current (_desc-current_dwimap) and a summary with the weights' fit (_desc-flowlines.json).  "
+                        "With --galerkin, from the round launched at its smaller end.  Lines again from the written "
+                        "fields, any number, without solving: python -m mpat.flowlines")
+    p.add_argument("--flowlines-spacing", dest="flowline_spacing", type=float, default=None, metavar="MM",
+                   help="--flowlines: about one line per MM x MM of each voxel's cross-section, then stop (fewer "
+                        "than N if that is enough; default: as many as N allows)")
+    p.add_argument("--flowlines-continue-floor", dest="flowline_continue_floor", type=float, default=1e-4,
+                   metavar="F", help="--flowlines: lines go on while one of the 8 voxels around them has at least F x "
+                                     "the density's peak (or is an end ROI's); seeds need 1e-3 (default 1e-4)")
+    p.add_argument("--flowlines-format", dest="flowline_formats", nargs="+", choices=("trk", "trx"),
+                   default=["trk"], help="--flowlines: the lines' file format(s), e.g. trx, or trk trx (default trk)")
+    p.add_argument("--galerkin-steer", type=float, default=0.0, metavar="S",
+                   help="--galerkin with --galerkin-points: curvature steering -- each direction's fODF tilted toward "
+                        "the bend of its peak, measured from the neighbouring voxels' peaks; 1: the midpoint rule "
+                        "(walkers follow arcs, not chords; a tight hairpin keeps 6%% more of its streamlines); 0: off")
+    p.add_argument("--galerkin-points", type=int, default=3, metavar="N",
                    help="--galerkin: each bin's walkers turn by the fODF interpolated at N^3 Gauss points of the bin "
-                        "(as DIPY's tracker, where each walker is) rather than one fODF per bin; N >= 3 (0: off).  "
+                        "(as DIPY's tracker, where each walker is) rather than one fODF per bin; N >= 3 (default 3; 0: off, "
+                        "with --galerkin-stop voxel).  "
                         "Fine fODF detail without finer bins; the fODF at the points is computed in the turns "
                         "(about the memory of no points), for spheres of up to 1024 directions")
     p.add_argument("--galerkin-seed-mask", default=None, metavar="NIFTI",
@@ -76,6 +113,8 @@ def main(argv=None):
                         "within the cone of the peak and of its reverse -- not from launches at the white "
                         "matter's edge.  To match pyAFQ's maps (pass the seed mask it wrote); one forward solve more, "
                         "and per end kind a backward and a forward")
+    p.add_argument("--gates", "--galerkin-gates", dest="galerkin_gates", action="store_true",
+                   help=argparse.SUPPRESS)      # gates are always on (mpat.gates): accepted, does nothing
     p.add_argument("--galerkin-seed-count", type=int, default=1_000_000, metavar="N",
                    help="--galerkin-seed-mask: seeds (default 1000000; pyAFQ's n_seeds with random_seeds, as DIPY's "
                         "random_seeds_from_mask).  The solves cost the same for any N: more seeds, less sampling "
@@ -116,14 +155,14 @@ def main(argv=None):
                         "time to go; default 30, or 5 with --verbose)")
     p.add_argument("--movie", "--galerkin-movie", dest="movie", nargs="?", type=int, const=40, default=None,
                    metavar="FRAMES",
-                   help="also write each bundle's solves as a video (<bundle>_desc-solves.mp4): the walkers "
-                        "spreading from the ends (forward), the chance of reaching an end spreading back "
-                        "(backward), then the bundle; at most FRAMES frames per solve (default 40).  The chain "
-                        "(not with --live) and --galerkin")
+                   help="also write each bundle's solves as a video (<bundle>_desc-solves.mp4): the bundle "
+                        "forming, then the bundle; at most FRAMES frames per solve (default 40).  --galerkin: each "
+                        "forward and its backward run together (the same results; one more state on the GPU) and "
+                        "each frame is the bundle so far; the chain (not with --live): the bundle's walkers' "
+                        "wavefront.  Never an end's probability on its own")
     p.add_argument("--ends-only", "--galerkin-ends-only", dest="ends_only", action="store_true",
                    help="drop the bundles' include ROIs (waypoints): start / end ROIs, exclusions and the "
-                        "hemisphere still apply (with --galerkin: one forward + backward pair per "
-                        "end kind instead of one per end kind and subset of include ROIs); the optic radiations' "
+                        "hemisphere still apply; the optic radiations' "
                         "thalamic end is then cut to its lateral-posterior-inferior eighth (the LGN's).  For "
                         "every solver, and for --rois-only")
     p.add_argument("--mni-thalamus", action="store_true",
@@ -136,9 +175,9 @@ def main(argv=None):
                    help="the anterior thalamic radiations as pyAFQ defines them, without the default exclusion "
                         "of the fornix / septum on the midline (MNI box x -3..3, y -28..15, z -5..22 mm)")
     p.add_argument("--synthseg-cst", action="store_true",
-                   help="corticospinal tracts from SynthSeg endpoints only: precentral, paracentral and postcentral "
-                        "cortex to the brainstem, "
-                        "no waypoints, the same midline rule (mpat.bundles.synthseg_cst_bd); runs SynthSeg's "
+                   help="corticospinal tracts with SynthSeg endpoints: precentral, paracentral and postcentral "
+                        "cortex to the brainstem, with pyAFQ's own include and exclude ROIs and midline rule "
+                        "(mpat.bundles.synthseg_cst_bd; its waypoints as gates); runs SynthSeg's "
                         "cortical parcellation and hypothalamus models once per subject if not done yet "
                         "(<stem>_model-synthseg2parc_dseg.nii.gz); with --pyafq, pyAFQ gets the same ends")
     p.add_argument("--pyafq", action="store_true",
@@ -154,8 +193,9 @@ def main(argv=None):
     p.add_argument("--colormap", metavar="NAME",
                    help="NiiVue colour map of the density on every viewer page (default actc), "
                         "e.g. jet, hot, cubehelix; 'bundle': one hue per bundle")
-    p.add_argument("--viz-rois", action="store_true",
-                   help="viewer pages also show each bundle's include (green) / exclude (red) ROIs")
+    p.add_argument("--viz-rois", action="store_true", default=True, help=argparse.SUPPRESS)    # on by default now
+    p.add_argument("--no-viz-rois", dest="viz_rois", action="store_false", default=True,
+                   help="viewer pages without each bundle's include (green) / exclude (red) ROIs and gates (violet)")
     p.add_argument("--flux", action="store_true", help="also write edge-flux maps per bundle (mpat.fields)")
     p.add_argument("--fixels", action="store_true",
                    help="also write an MRtrix fixel directory with each bundle's expected streamlines per fixel "
@@ -183,6 +223,8 @@ def main(argv=None):
                         "AFQ.definitions image / mapping classes in scope, e.g. "
                         "'dict(bundle_info=abd.baby_bd(), brain_mask_definition=BabyBrainMask())'")
     a = p.parse_args(argv)
+    if a.yeh_atlas and len(a.yeh_atlas) > 2:
+        p.error("--yeh-atlas: MAPS [TRK]")
     if a.galerkin:
         from .galerkin import parse_step
 
@@ -195,9 +237,11 @@ def main(argv=None):
         if a.galerkin_seed_count < 1:
             p.error("--galerkin-seed-count must be positive")
         if a.galerkin_stop == "interp" and not a.galerkin_points:
-            p.error("--galerkin-stop interp (the default) needs --galerkin-points N (N >= 3); or pass "
-                    "--galerkin-stop voxel")
+            p.error("--galerkin-stop interp (the default) needs --galerkin-points N (N >= 3; the default is 3); "
+                    "or pass --galerkin-stop voxel")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    # pyAFQ logs this for every template ROI already on its grid: hundreds of lines a run
+    logging.getLogger("AFQ").addFilter(lambda r: not str(r.msg).startswith("Resampling skipped"))
     from AFQ.api.participant import ParticipantAFQ
 
     from .afq import run, write_rois, write_viz
@@ -248,7 +292,9 @@ def main(argv=None):
         sift2=a.sift2, arbor=a.arbor, arbor_branches=a.arbor_branches,
         save_transitions=a.save_transitions or False,
         live=a.live, ends_only=a.ends_only,
-        movie=a.movie)
+        movie=a.movie, yeh_atlas=a.yeh_atlas, yeh_tau=a.yeh_tau, yeh_alpha=a.yeh_alpha, yeh_trust=a.yeh_trust,
+        flowlines=a.flowlines, flowline_spacing=a.flowline_spacing,
+        flowline_continue_floor=a.flowline_continue_floor, flowline_formats=tuple(a.flowline_formats))
     if a.pyafq:   # pyAFQ's recognition: MPAT's rules removed, MPAT-only bundles (fornix) dropped
         from .bundles import pyafq_bd
 
