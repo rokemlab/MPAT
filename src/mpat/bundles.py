@@ -6,6 +6,9 @@ beyond that is a rule, kept as data in one place:
 
 * ``MPAT_RULES`` -- rules for pyAFQ's own bundles, by name, applied to whichever bundle
   dictionary a run uses (so a plain pyAFQ dictionary gets them too);
+* ``SYNTHSEG_RULES`` -- the same, the subject's own endpoints from SynthSeg in place of pyAFQ's
+  template ones (the corticospinal tracts, the optic radiations, the temporal callosal bundle);
+  applied unless a run asks for the templates (``mni``, ``--mni``);
 * an entry's ``"mpat"`` sub-dictionary -- rules carried by the bundle itself, which override
   ``MPAT_RULES``.  Newer pyAFQ rejects unknown criteria, so pyafq_bd(bd) strips this key
   before pyAFQ's own recognition.
@@ -16,6 +19,7 @@ Rules (``RULE_DEFAULTS`` hold for every bundle that does not set them):
                        warped with pyAFQ's mapping
     include_mni_boxes  the same, as inclusion ROIs
     drop_include  leave pyAFQ's include ROIs out (the bundle by its ends and exclusions alone)
+    drop_exclude  leave pyAFQ's exclude ROIs out (the hemisphere, cross_midline, still applies)
     behind_others  include ROIs (their places in pyAFQ's list, from 0) cut to what lies behind
                    (posterior to: world y less than) all of the bundle's other include ROIs
     keep_include  only these of pyAFQ's include ROIs (their places in its list, from 0)
@@ -23,11 +27,16 @@ Rules (``RULE_DEFAULTS`` hold for every bundle that does not set them):
               at 0 (mpat.afq.subtract_densities)
     start_synthseg     start / end ROIs as SynthSeg labels of the subject (AFQ.nn.synthseg
     end_synthseg       SynthSegLabels names or values); they replace any template start / end
-    synthseg_tol_mm    how far start / end ROIs given as SynthSeg labels are grown, mm (None: pyAFQ's
-                       dist_to_atlas, 4 mm by default, as for template ROIs; 0: the labels as they are)
+    start_mask         start / end ROIs as masks of the subject (paths or images, any grid: nearest
+    end_mask           neighbour onto the DWI's); they replace any template or SynthSeg start / end
+    synthseg_tol_mm    how far start / end ROIs given as SynthSeg labels or masks are grown, mm (None:
+                       pyAFQ's dist_to_atlas, 4 mm by default, as for template ROIs; 0: as they are)
     thalamus           "synthseg": a start / end ROI that is the template's thalamus becomes the
                        subject's SynthSeg thalamus (when pyAFQ's tissue comes from SynthSeg);
                        "template": keep it
+    lgn                "start" / "end": that ROI is the subject's lateral geniculate nucleus on the
+                       bundle's side (mpat.afq.lgn_rois: SynthSeg's thalamus and its neighbours, or
+                       masks given, e.g. HIPS-THOMAS's)
 
 A cross_midline=False bundle is kept to its hemisphere strictly: the other side of world x = 0
 is excluded (images must be oriented so that the midline is x = 0).
@@ -35,9 +44,10 @@ is excluded (images must be oriented so that the midline is x = 0).
 ``mpat_bd()`` is MPAT's default dictionary: pyAFQ's defaults (default + SLF + callosal) and
 the hippocampal cingulum and the fornix (MPAT only: its ends are SynthSeg labels, which
 pyAFQ's segmentation does not read; ``fornix=False`` leaves it out; pyafq_bd(bd) gives the
-dictionary pyAFQ's own recognition accepts).  ``mpat_bd(synthseg_cst=True)`` (``--synthseg-cst``)
-swaps pyAFQ's corticospinal tracts' endpoints for SynthSeg's, keeping pyAFQ's waypoints
-(synthseg_cst_bd).
+dictionary pyAFQ's own recognition accepts).  Its corticospinal tracts, optic radiations and
+temporal callosal bundle end in SynthSeg's labels (SYNTHSEG_RULES), keeping pyAFQ's waypoints and
+exclusions but for the optic radiations' (their ends alone); with ``mni`` they are pyAFQ's, template ends and all.  The hippocampal cingulum's
+and the fornix's SynthSeg ends stay either way: pyAFQ has no template ends for them.
 """
 from __future__ import annotations
 
@@ -55,8 +65,9 @@ FORNIX_BOX_MNI = dict(x=(-3.0, 3.0), y=(-28.0, 15.0), z=(-5.0, 22.0))
 FORNIX_BODY_MNI = dict(x=(-4.0, 4.0), y=(-16.0, -14.0), z=(8.0, 22.0))
 
 RULE_DEFAULTS = dict(exclude_mni_boxes=(), include_mni_boxes=(), start_synthseg=None,
-                     end_synthseg=None, synthseg_tol_mm=None, thalamus="synthseg", drop_include=False,
-                     subtract=(), behind_others=(), keep_include=None)
+                     end_synthseg=None, start_mask=None, end_mask=None, synthseg_tol_mm=None,
+                     thalamus="synthseg", lgn=None, drop_include=False,
+                     drop_exclude=False, subtract=(), behind_others=(), keep_include=None)
 
 # SynthSeg's (Desikan-Killiany) temporal lobe, as FreeSurfer's lobes group it
 SYNTHSEG_TEMPORAL = ("SUPERIORTEMPORAL", "MIDDLETEMPORAL", "INFERIORTEMPORAL", "TRANSVERSETEMPORAL", "BANKSSTS",
@@ -67,13 +78,6 @@ MPAT_RULES = {
     # lateral to the ventricles
     "Left Anterior Thalamic": dict(exclude_mni_boxes=[FORNIX_BOX_MNI]),
     "Right Anterior Thalamic": dict(exclude_mni_boxes=[FORNIX_BOX_MNI]),
-    # the temporal callosal fibres from temporal lobe to temporal lobe: SynthSeg's temporal cortex
-    # as the ends (pyAFQ's order runs right -> midline -> left: the right is the start), not grown,
-    # and of the waypoints only the midsagittal one (the 2nd) -- the temporal waypoints, as gates,
-    # bent the walls oddly
-    "Callosum Temporal": dict(start_synthseg=[f"CTX_RH_{p}" for p in SYNTHSEG_TEMPORAL],
-                              end_synthseg=[f"CTX_LH_{p}" for p in SYNTHSEG_TEMPORAL], synthseg_tol_mm=0.0,
-                              keep_include=[1]),
     # the vertical occipital fasciculus by its ends alone, less the posterior arcuate's and the
     # temporo-parietal tract's densities (floored at 0) -- roughly what pyAFQ's rule against the
     # posterior arcuate does
@@ -83,11 +87,54 @@ MPAT_RULES = {
 }
 
 
-def rules(bd, name):
-    """The MPAT rules of bundle ``name`` in ``bd``: RULE_DEFAULTS, then MPAT_RULES, then the
-    entry's own "mpat" sub-dictionary."""
+SYNTHSEG_CST_CORTEX = ("PRECENTRAL", "PARACENTRAL", "POSTCENTRAL")   # the central (sensorimotor) cortex
+SYNTHSEG_V1 = ("CUNEUS", "PERICALCARINE", "LINGUAL")   # the optic radiations' cortex: V1's banks, above and below
+
+
+def synthseg_cst_labels(side):
+    """(start, end) SynthSeg labels of the corticospinal tract on ``side``: the precentral,
+    paracentral and postcentral cortex (SYNTHSEG_CST_CORTEX, SynthSeg's cortical parcellation),
+    and the brainstem."""
+    h = {"Left": "LH", "Right": "RH"}[side]
+    return [f"CTX_{h}_{p}" for p in SYNTHSEG_CST_CORTEX], ["BRAIN_STEM"]
+
+
+def _side_rules():
+    out = {}
+    for side in ("Left", "Right"):
+        start, end = synthseg_cst_labels(side)
+        # the central cortex to the brainstem, not grown: the subject's own labels, with no
+        # registration error to allow for (pyAFQ's waypoints and exclusions kept, as gates)
+        out[f"{side} Corticospinal"] = dict(start_synthseg=start, end_synthseg=end, synthseg_tol_mm=0.0)
+        # the LGN (lgn_rois) to the calcarine, cuneus and lingual cortex, not grown: by its ends alone
+        # (pyAFQ's waypoints and exclusions left out; kept to its hemisphere)
+        h = {"Left": "LH", "Right": "RH"}[side]
+        out[f"{side} Optic Radiation"] = dict(lgn="start", end_synthseg=[f"CTX_{h}_{p}" for p in SYNTHSEG_V1],
+                                              synthseg_tol_mm=0.0, drop_include=True, drop_exclude=True)
+    return out
+
+
+SYNTHSEG_RULES = {
+    **_side_rules(),
+    # the temporal callosal fibres from temporal lobe to temporal lobe: SynthSeg's temporal cortex
+    # as the ends (pyAFQ's order runs right -> midline -> left: the right is the start), not grown,
+    # and of the waypoints only the midsagittal one (the 2nd) -- the temporal waypoints, as gates,
+    # bent the walls oddly
+    "Callosum Temporal": dict(start_synthseg=[f"CTX_RH_{p}" for p in SYNTHSEG_TEMPORAL],
+                              end_synthseg=[f"CTX_LH_{p}" for p in SYNTHSEG_TEMPORAL], synthseg_tol_mm=0.0,
+                              keep_include=[1]),
+}
+# the bundles whose SynthSeg ends pyAFQ's own recognition gets too (mpat.afq.synthseg_ends_for_pyafq)
+PYAFQ_SYNTHSEG_ENDS = tuple(n for n in SYNTHSEG_RULES if "Corticospinal" in n or "Optic Radiation" in n)
+
+
+def rules(bd, name, mni=False):
+    """The MPAT rules of bundle ``name`` in ``bd``: RULE_DEFAULTS, then MPAT_RULES, then (unless
+    ``mni``: pyAFQ's template ends) SYNTHSEG_RULES, then the entry's own "mpat" sub-dictionary."""
     out = dict(RULE_DEFAULTS)
     out.update(MPAT_RULES.get(name, {}))
+    if not mni:
+        out.update(SYNTHSEG_RULES.get(name, {}))
     try:
         own = bd[name].get("mpat") or bd[name].get("mcat") or {}   # "mcat": the old name, still read
     except (KeyError, AttributeError):
@@ -157,54 +204,9 @@ def pyafq_bd(bd):
     return out
 
 
-SYNTHSEG_CST_CORTEX = ("PRECENTRAL", "PARACENTRAL", "POSTCENTRAL")   # the central (sensorimotor) cortex
-
-
-def synthseg_cst_labels(side):
-    """(start, end) SynthSeg labels of the SynthSeg corticospinal tract on ``side``: the
-    precentral, paracentral and postcentral cortex (SYNTHSEG_CST_CORTEX, SynthSeg's cortical
-    parcellation), and the brainstem."""
-    h = {"Left": "LH", "Right": "RH"}[side]
-    return [f"CTX_{h}_{p}" for p in SYNTHSEG_CST_CORTEX], ["BRAIN_STEM"]
-
-
-def synthseg_cst_bd(resample_to=None, waypoints=True):
-    """The corticospinal tracts with SynthSeg endpoints: each side's precentral, paracentral and
-    postcentral cortex to the brainstem (synthseg_cst_labels), kept to its own hemisphere as pyAFQ's
-    CST is.  ``waypoints`` (default): with pyAFQ's own include and exclude ROIs (and probability
-    map) too -- cheap as gates (mpat.gates); False: endpoints only.  The labels are used as they are
-    (synthseg_tol_mm 0), not grown by pyAFQ's 4 mm dist_to_atlas: they are the subject's own, with
-    no registration error to allow for.  Named as pyAFQ's CSTs, so they replace them in a
-    dictionary.  The cortical parcels come from rerunning SynthSeg with its parcellation
-    (mpat.afq.synthseg_parcellated); pyAFQ's own recognition reads them as subject-space masks
-    (mpat.afq.synthseg_cst_for_pyafq, endpoints only)."""
-    import AFQ.api.bundle_dict as abd
-
-    names = [f"{side} Corticospinal" for side in ("Left", "Right")]
-    if waypoints:                           # pyAFQ's own CST entries, their ends swapped for SynthSeg's
-        bd = abd.default_bd()[names]
-        if resample_to is not None:
-            bd.resample_to = resample_to
-    else:
-        kw = {} if resample_to is None else dict(resample_to=resample_to)
-        bd = abd.BundleDict({n: dict(cross_midline=False) for n in names}, **kw)
-    for side, name in zip(("Left", "Right"), names):
-        start, end = synthseg_cst_labels(side)
-        entry = bd._dict[name]
-        for k in ("start", "end"):
-            entry.pop(k, None)
-        entry.update(cross_midline=False, mpat=dict(start_synthseg=start, end_synthseg=end, synthseg_tol_mm=0.0))
-    return bd
-
-
-def mpat_bd(fornix=True, synthseg_cst=False):
-    """MPAT's default bundle dictionary (see the module docstring); ``synthseg_cst``: the
-    corticospinal tracts from SynthSeg endpoints (synthseg_cst_bd) instead of pyAFQ's."""
+def mpat_bd(fornix=True):
+    """MPAT's default bundle dictionary (see the module docstring)."""
     import AFQ.api.bundle_dict as abd
 
     bd = abd.default_bd() + abd.slf_bd() + abd.callosal_bd() + hcc_bd()
-    bd = bd + fornix_bd() if fornix else bd
-    if synthseg_cst:
-        cst = synthseg_cst_bd()
-        bd = bd[[n for n in bd if n not in set(cst)]] + cst
-    return bd
+    return bd + fornix_bd() if fornix else bd

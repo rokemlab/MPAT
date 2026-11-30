@@ -317,3 +317,56 @@ def test_sites_not_in_the_excluded_hemisphere():
     assert g["start"].sum() >= 0.8 * start.sum() and g["end"].sum() >= 0.8 * end.sum()
     assert not (g["gates"] & other).any()
     assert _crossings(dict(g, exclude=g["exclude"] | other), wm)
+
+
+def test_made_ends_only_in_end_tissue():
+    """A made end is the voxels next to its stretch outside the white matter that may be ends
+    (``end_tissue``: grey matter and the brain's edge), not the CSF beside it: with Galerkin's stop
+    "interp" every voxel is a valid end, so ventricle walls would launch and end walkers."""
+    I, J, K, start, end = _box()
+    wm = (I >= 1) & (I <= 28) & (J >= 1) & (J <= 19) & (K >= 1) & (K <= 19)
+    roi = _seal((I == 15) & (abs(J - 10) <= 3) & (abs(K - 10) <= 3))
+    csf = ~wm & (J <= 10)                                # half the shell around the white matter: "ventricles"
+    spec = dict(name="o", include=[roi], exclude=None, start=None, end=None)
+    g = planes_spec(spec, wm)
+    assert (g["start"] & csf).any() and (g["end"] & csf).any()
+    g = planes_spec(spec, wm, end_tissue=~csf)
+    assert not (g["start"] & csf).any() and not (g["end"] & csf).any()
+    assert g["start"].any() and g["end"].any()
+
+
+def test_no_hole_into_a_stretch_beyond():
+    """A wall voxel that also touches a third stretch (where planes cross) is no hole: no two
+    26-neighbours outside the walls lie in stretches 0 and 2, so nothing skips the ROI between."""
+    from mpat.gates import _walls
+
+    seg = np.zeros((7, 7, 3), np.int64)
+    seg[2:4] = 1
+    seg[4:] = 2
+    seg[2:4, :2] = 2                                     # stretch 2 reaches back to touch stretch 0
+    walls, holes = _walls(seg, [np.ones(seg.shape, bool)] * 2)
+    assert holes[1, 5, 1] and holes[2, 5, 1]             # between 0 and 1 alone: a hole
+    assert not holes[1, 1, 1] and not holes[2, 1, 1]     # touching 2 as well: wall
+    opn = seg.copy()
+    opn[walls & ~holes] = -1
+    P = np.pad(opn, 1, constant_values=-1)
+    for o in np.argwhere(np.ones((3, 3, 3))) - 1:
+        nb = P[tuple(slice(1 + a, 1 + a + n) for a, n in zip(o, seg.shape))]
+        assert not ((opn == 0) & (nb == 2)).any()
+
+
+def test_holes_whole_with_anisotropic_voxels():
+    """With anisotropic voxels the ROI's projections onto an oblique plane lie up to the largest
+    side apart: the hole covers the column between them (HOLE_R x the largest side), no stripes."""
+    from mpat.gates import _columns
+
+    z = np.array([1.0, 1.0, 2.5])
+    X = np.indices((30, 30, 14)).transpose(1, 2, 3, 0) * z
+    for n in ([1.0, 0.3, 1.0], [0.2, 1.0, 1.0]):
+        n = np.asarray(n) / np.linalg.norm(n)
+        d = (X - np.array([15.0, 15.0, 17.5])) @ n
+        across = np.linalg.norm(X - np.array([15.0, 15.0, 17.5]) - d[..., None] * n, axis=-1)
+        roi = (np.abs(d) <= 1.0) & (across <= 9)
+        col, _ = _columns(roi, z, reach=4.0)
+        inside = (np.abs(d) > 1.0) & (np.abs(d) <= 3.0) & (across <= 6)
+        assert col[inside].all()

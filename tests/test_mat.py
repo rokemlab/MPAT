@@ -292,7 +292,8 @@ def test_pyafq_flowlines(tmp_path):
     import mpat
 
     f = make_subject(tmp_path / "raw")
-    mpat.run(make_afq(f, tmp_path / "afq"), n_proc=2, max_mem="2GB", flowlines=300, cores=False, viz=False)
+    mpat.run(make_afq(f, tmp_path / "afq"), n_proc=2, max_mem="2GB", flowlines=300, cores=False, viz=False,
+             flowline_weights=True)
     out = tmp_path / "afq" / "mpat"
     for b, axis in (("A", 0), ("B", 1)):
         J = nib.load(out / f"sub-01_bundle-{b}_desc-current_dwimap.nii.gz").get_fdata()
@@ -306,3 +307,11 @@ def test_pyafq_flowlines(tmp_path):
         assert s["current"]["reach_both_ends"] > 0.8 * 300 and s["current"]["weight_fit_residual_l1"] < 0.5
         assert json.load(open(out / f"sub-01_bundle-{b}_desc-summary.json"))["result"]["current_toward"] in (
             "start", "end")
+        cf = nib.load(out / f"sub-01_bundle-{b}_desc-colorflow_dwimap.nii.gz").get_fdata()
+        assert cf.max() <= 1 and cf[m][:, axis].sum() > 0.9 * cf[m].sum()      # as color FA: along its axis
+    mpat.run(make_afq(f, tmp_path / "afq"), n_proc=2, max_mem="2GB", flowlines=100, cores=False, viz=False,
+             out_dir=str(tmp_path / "start"), flowline_seed="start", flowline_floor=1e-5)
+    for b in ("A", "B"):                                 # seeds next to the start end alone
+        s = json.load(open(tmp_path / "start" / f"sub-01_bundle-{b}_desc-flowlines.json"))
+        assert s["seed"] == "start" and 0 < s["seed_voxels"] < s["bundle_voxels"] and s["floor"] == 1e-5
+        assert s["current"]["lines"] > 50

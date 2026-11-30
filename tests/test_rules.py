@@ -1,15 +1,15 @@
-"""MPAT's own bundle rules (mpat.bundles.MPAT_RULES)."""
+"""MPAT's own bundle rules (mpat.bundles.MPAT_RULES, SYNTHSEG_RULES)."""
 import numpy as np
 import nibabel as nib
 
-from mpat.bundles import MPAT_RULES
+from mpat.bundles import SYNTHSEG_RULES
 
 
 def test_callosum_temporal_rule():
     """Temporal cortex to temporal cortex (SynthSeg), through the midsagittal waypoint alone."""
     from mpat.bundles import synthseg_values
 
-    r = MPAT_RULES["Callosum Temporal"]
+    r = SYNTHSEG_RULES["Callosum Temporal"]
     assert r["keep_include"] == [1] and r["synthseg_tol_mm"] == 0.0
     assert len(synthseg_values(r["start_synthseg"])) == len(synthseg_values(r["end_synthseg"])) == 9
     assert all("RH" in n for n in r["start_synthseg"]) and all("LH" in n for n in r["end_synthseg"])
@@ -50,3 +50,32 @@ def test_behind_others():
     left = (I == 4) & (J >= 14) & (J <= 22)
     cut, back = behind_others([right, mid, left], 1, aff)
     assert back == -3.0 and cut.any() and not cut[:, 12:].any() and np.array_equal(cut, mid & (J < 12))
+
+
+def test_mask_ends(tmp_path):
+    """start_mask / end_mask: the subject's masks, nearest neighbour onto the grid, not grown with
+    synthseg_tol_mm 0, grown as SynthSeg ends otherwise."""
+    from mpat.afq import bundle_specs_iter
+
+    ref = nib.Nifti1Image(np.zeros((10, 10, 10), np.uint8), np.diag([2.0, 2, 2, 1]))
+    fine = np.zeros((20, 20, 20), np.uint8)                     # the masks on a 1 mm grid
+    fine[2:6, 8:12, 8:12] = 1
+    nib.save(nib.Nifti1Image(fine, np.eye(4)), tmp_path / "a.nii.gz")
+    b = np.zeros((10, 10, 10), np.uint8)
+    b[7, 5, 5] = 1
+
+    class BD(dict):
+        def transform_rois(self, name, mapping, ref_img):
+            return {}
+    bd = BD(X=dict(cross_midline=None, mpat=dict(start_mask=str(tmp_path / "a.nii.gz"), synthseg_tol_mm=0.0,
+                                                 end_mask=nib.Nifti1Image(b, ref.affine))),
+            Y=dict(cross_midline=None, mpat=dict(start_mask=nib.Nifti1Image(b, ref.affine), synthseg_tol_mm=2.0)))
+
+    class AFQ:
+        def export(self, key):
+            return {"bundle_dict": bd, "mapping": None, "segmentation_params": {}}[key]
+    x, y = bundle_specs_iter(AFQ(), ref, np.zeros((10, 10, 10), bool), ["X", "Y"])
+    want = np.zeros((10, 10, 10), bool)
+    want[1:3, 4:6, 4:6] = True                                   # 1 mm voxels 2-5 -> 2 mm voxels 1-2
+    assert np.array_equal(x["start"], want) and np.array_equal(x["end"], b > 0)
+    assert y["start"].sum() > 1 and y["start"][7, 5, 5] and "end" not in y

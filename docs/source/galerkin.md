@@ -153,3 +153,59 @@ seed, against 0.40 for the sampled walkers (and 0.33 with one bin).
 The bends' settings: 2 mm voxels, a 0.5 mm step, a 30 degree turning angle, a 100-direction
 sphere (`repulsion100`, to keep the documentation's build quick), Watson lobes of concentration
 30, and solves run until fewer than 1e-4 of the launched walkers are left (`--tol`).
+
+## Many solves at once
+
+Every solve on one model steps its walkers by the same rules. What differs is where they start,
+what their ends are worth, which voxels they avoid and when they stop. `mpat.channels` steps
+several solves together, one channel each. The pieces and cells are read once for all of them,
+and in the turns at points each point's fODF is computed once for several channels. The results
+are those of the solves one at a time, up to the order of floating-point sums.
+
+A bundle's rounds are its launches from each end (two end kinds), times its avoid sets: two
+rounds for most bundles. Each round is a channel, its forwards stepped together and then its
+backwards. Each round on its own uses most of the GPU's time waiting on memory, so two channels
+cost much less than twice one.
+
+By default (`--galerkin-batch auto`), as many bundles are solved at once as fit in the GPU's free
+memory. A batch holds each bundle's density on the GPU until it is done, and its rounds as
+channels. Bundles share a model when each one's own voxels (the white matter its exclusions leave
+it) are more than 85% of the model's: those kept to one side share that hemisphere's white
+matter, and those that exclude little share all of it. Each bundle's exclusions are its channels',
+so the results are the same as one at a time. The pyAFQ ROIs of every bundle are made first, then
+the batches are solved; the maps, lines and table are in pyAFQ's order. `--galerkin-batch N` puts
+at most N bundles in a batch, and `--galerkin-batch 1` solves one bundle at a time on its own
+model, its rounds still together. Batches need one bin per voxel (`--galerkin-bins 1`) and
+launched bundles, and are not made with `--live` or `--movie`. A bundle with a soft
+maximum length is still solved on its own.
+
+With `--galerkin-rounds-separately` (for a GPU with little memory), each bundle is solved on its
+own and its rounds one after the other, a round's memory at a time. One bundle at a time, its
+rounds are solved together whenever two fit on the GPU.
+
+`mpat.channels.connectome` gives every pair of labels as a bundle (start: one label, end: the
+other, nothing excluded) from one forward and one backward per label, instead of two of each per
+pair. The forward from a label does not depend on the other end, nor the backward to a label on
+where the walkers start. One backward to each label, read at each forward's step count, serves
+every pair.
+
+```python
+from mpat import channels
+
+con = channels.connectome(model, labels, densities=True)   # model: a mpat.galerkin.Galerkin
+con["expected"]           # (R, R): each pair's expected streamlines
+con["density"][(1, 2)]    # the bundle between labels 1 and 2, path length per voxel
+```
+
+## Colorflow maps
+
+Every bundle's current (`_desc-current_dwimap`) is written with a colorflow map beside it
+(`_desc-colorflow_dwimap`).  These
+follow the convention of pyAFQ's color FA (`_model-tensor_param-cfa_dwimap`):
+
+- Each voxel's colour is the flow's absolute direction: red along the array's first axis, green
+  its second, blue its third.
+- Its brightness is the flow's magnitude over the magnitude's 99.5th percentile, clipped at 1.
+
+Each map is thus a picture of one bundle, loaded and viewed as color FA is.
+`python -m mpat.flowlines <stem> --colorflow-only` writes the map from an existing current.

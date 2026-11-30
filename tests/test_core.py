@@ -121,6 +121,9 @@ def test_tube_and_viewer(tmp_path):
     assert [v.name for v in nv.volumes][1:] == ["ARC_logdensity.nii.gz"]
     assert "mpat_dseg" in nv.volumes[0].name and [m.name for m in nv.meshes] == ["ARC_core.obj"]
     assert (tmp_path / "sub-01_bundle-ARC_desc-core.trx").exists()     # computed and saved
+    import zipfile                                                     # offsets unsigned (TRX spec)
+
+    assert "offsets.uint64" in zipfile.ZipFile(tmp_path / "sub-01_bundle-ARC_desc-core.trx").namelist()
 
 
 def test_glyph_mz3():

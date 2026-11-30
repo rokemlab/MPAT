@@ -228,7 +228,6 @@ def write_core(core, prefix, ref, extra=None):
     """``<prefix>_desc-core_path.tsv`` (nodes) and ``<prefix>_desc-core.trx`` (one streamline, on
     the grid of ``ref``, a nibabel image such as the density map)."""
     from dipy.io.stateful_tractogram import Space, StatefulTractogram
-    from dipy.io.streamline import save_tractogram
 
     tsv = f"{prefix}_desc-core_path.tsv"
     with open(tsv, "w") as fh:
@@ -236,8 +235,9 @@ def write_core(core, prefix, ref, extra=None):
         for i, (p, v) in enumerate(zip(core.xyz, core.density)):
             fh.write(f"{i}\t{p[0]:.3f}\t{p[1]:.3f}\t{p[2]:.3f}\t{v:.6g}\n")
     trx = f"{prefix}_desc-core.trx"
-    save_tractogram(StatefulTractogram([core.xyz.astype(np.float32)], ref, Space.RASMM), trx,
-                    bbox_valid_check=False)
+    from .trxio import save_trx             # offsets uint64, as the TRX spec requires
+
+    save_trx(StatefulTractogram([core.xyz.astype(np.float32)], ref, Space.RASMM), trx)
     with open(f"{prefix}_desc-core.json", "w") as fh:
         json.dump(dict(method="cross-section ridge path (mpat.core)", ends=core.ends,
                        n_nodes=int(len(core.xyz)), length_mm=round(core.length_mm, 1),

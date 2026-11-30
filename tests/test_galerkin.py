@@ -113,6 +113,36 @@ def test_monte_carlo():
     assert np.abs(r.density - dens).sum() / dens.sum() < 0.08
 
 
+def test_long_step_launches():
+    """With a step of a voxel or more, no step lands a walker back in its own voxel: the launch
+    faces' entering directions still have their landings (the walkers start in the bin next to the
+    face), so the launched walkers are not lost -- before, the tube's bundle was empty."""
+    from dataclasses import replace
+
+    sh, wm, absorb, spec = _tube()
+    r = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, replace(CFG, step=1.2), device=DEV).bundle(spec)
+    assert r.info["expected_bundle_streamlines"] > 0.5 * r.info["launched_walkers"]
+    assert abs(r.info["endpoint_mass_check"] - 1) < 1e-5
+
+
+def test_fine_bytes_estimate():
+    """Bundles._fine_bytes (the check before a solve in finer bins) is near what the fine model
+    takes with points (the default): its build's arrays and the solve's two states and landings --
+    not several times more, as when it counted a table per point."""
+    from dataclasses import replace
+
+    import warp as wp
+
+    sh, wm, absorb, spec = _tube()
+    cfg = replace(CFG, bins=2, points=3, stop="interp")
+    b = Bundles(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV, stop_map=wm.astype(np.float32))
+    est = b._fine_bytes(wm, b._model(b.coarse)) - 2e8
+    fine = b._model(cfg, wm)
+    took = sum(v.capacity for v in vars(fine).values() if isinstance(v, wp.array))
+    took += 80 * fine.P * fine.k3 + 40 * fine.Lt * fine.k3
+    assert 0.7 * took < est < 1.5 * took
+
+
 def test_launch_from_one_end():
     """Walkers launched from one end only, and only in some directions: the both-ways bundle is
     the sum of the two one-way bundles, and the ungated one-way bundle the sum of the two

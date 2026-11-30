@@ -18,7 +18,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from .chain import ABSORB_CLASSES, Chain, ChainConfig
+from .chain import ABSORB_CLASSES, VALID_ENDS, Chain, ChainConfig
 from .geometry import visitation_odf
 from .solve import Clock, overlength_states, prepare_launches, segment_bundles
 
@@ -202,7 +202,7 @@ def behind_others(include, i, affine):
 
 
 def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_midline=(), fornix=True,
-                      hypo_file=None, parc_file=None, ends_only=False):
+                      hypo_file=None, parc_file=None, ends_only=False, mni=False, lgn=None):
     """MPAT bundle specs from pyAFQ's bundle dictionary and MPAT's rules (mpat.bundles): include /
     exclude ROIs (sealed), start / end ROIs grown by pyAFQ's ``dist_to_atlas``, and the other
     hemisphere excluded for bundles that may not cross the midline.  Other pyAFQ criteria
@@ -220,9 +220,12 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
     hypo_file   where SynthSeg with the hypothalamus is kept, when a bundle's SynthSeg ROIs use
                 the hypothalamus (the fornix) and pyAFQ's SynthSeg lacks it (_synthseg_on_grid)
     ends_only   drop the include ROIs (waypoints): start / end ROIs, exclusions and the hemisphere
-                define the bundle; an optic radiation's thalamic end is then cut to its lateral-
-                posterior-inferior eighth, the LGN's (lgn_end), since no waypoints keep out the
-                pulvinar's occipital fibres
+                define the bundle; an optic radiation's thalamic end (the template's, with mni) is
+                then cut to its lateral-posterior-inferior eighth, the LGN's (lgn_end), since no
+                waypoints keep out the pulvinar's occipital fibres
+    mni         pyAFQ's template ends where MPAT would use SynthSeg's (mpat.bundles.SYNTHSEG_RULES)
+    lgn         the LGN ends (rule lgn): a HIPS-THOMAS folder or (left, right) masks; default
+                SynthSeg's guess (lgn_rois)
     thalamus    {"left": mask, "right": mask} on ``ref_img``'s grid (SynthSeg's): a start / end
                 ROI that is the template's thalamus -- at least half of it within ``dist_to_atlas``
                 of a thalamus, or its centre inside one -- is replaced by the subject's thalamus
@@ -250,8 +253,9 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
 
     order = list(names or list(bd))
     rois_of = _warps_ahead(bd, order, mapping, ref_img)
+    lgns = None
     for name in order:
-        r = rules(bd, name)
+        r = rules(bd, name, mni=mni)
         rois = rois_of(name)
         arr = lambda img: _on_grid(img, ref_img, order=0) > 0  # noqa: E731
         spec = dict(name=name, include=[seal_26(arr(m)) for m in rois.get("include", [])])
@@ -275,12 +279,29 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
                 inc[i] = cut
             else:
                 log.warning("%s: nothing of include ROI %d lies behind the others: kept as it is", name, i + 1)
-        exc = [seal_26(arr(m)) for m in rois.get("exclude", [])]
+        exc = [] if r["drop_exclude"] else [seal_26(arr(m)) for m in rois.get("exclude", [])]
+        if r["drop_exclude"] and rois.get("exclude"):
+            log.info("%s: its %d exclude ROI(s) dropped (drop_exclude)", name, len(rois["exclude"]))
         exc += [box(b) for b in r["exclude_mni_boxes"] if fornix or dict(b) != FORNIX_BOX_MNI]
         spec["exclude_rois"] = np.any(exc, axis=0) if exc else None      # without the hemisphere (for display)
         for k in ("start", "end"):
             labels = r[f"{k}_synthseg"]
-            if labels:
+            if r["lgn"] == k:                                       # the subject's LGN on its side
+                if lgns is None:
+                    lgns = lgn_rois(afq, ref_img, lgn)
+                side = "left" if _is_left(name, spec, x) else "right"
+                roi = lgns[side]
+                labels = ["LGN"]                                        # (grown as SynthSeg ends are)
+                log.info("%s %s: the %s LGN (%d voxels)", name, k, side, int(roi.sum()))
+            elif r[f"{k}_mask"] is not None:                         # a mask of the subject's
+                m = r[f"{k}_mask"]
+                roi = _on_grid(nib.load(m) if isinstance(m, (str, os.PathLike)) else m, ref_img, order=0) > 0
+                roi = roi[..., 0] if roi.ndim == 4 else roi
+                labels = [f"mask {Path(m).name if isinstance(m, (str, os.PathLike)) else '(image)'}"]
+                if not roi.any():
+                    log.warning("%s %s: its mask is empty on this grid", name, k)
+                log.info("%s %s: %s (%d voxels)", name, k, labels[0], int(roi.sum()))
+            elif labels:
                 values = synthseg_values(labels)
                 if seg is None or not _extras(values) <= seg_has:
                     seg = _synthseg_on_grid(afq, ref_img, values, hypo_file=hypo_file, parc_file=parc_file)
@@ -311,7 +332,17 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
             if spec["include"]:
                 log.info("%s: its %d include ROI(s) dropped (ends only)", name, len(spec["include"]))
                 spec["include"] = []
-            spec = lgn_end(spec, thalamus, ref_img.affine)
+            if not r["lgn"]:
+                spec = lgn_end(spec, thalamus, ref_img.affine)
+        for k in ("start", "end"):              # the subject's ends under template exclusions: say so
+            own = r["lgn"] == k or r[f"{k}_synthseg"] or r[f"{k}_mask"] is not None
+            if own and spec.get(k) is not None and spec["exclude_rois"] is not None:
+                lost = int((spec[k] & spec["exclude_rois"]).sum())
+                if lost:
+                    log.warning("%s: its exclusion ROIs cover %d of the %d voxels of its %s ROI (%s): those are "
+                                "not ends", name, lost, int(spec[k].sum()), k,
+                                "the LGN" if r["lgn"] == k else "its mask" if r[f"{k}_mask"] is not None
+                                else ", ".join(map(str, r[f"{k}_synthseg"])))
         yield spec
 
 
@@ -360,6 +391,165 @@ def lgn_end(spec, thalamus, affine):
 
 
 HYPOTHALAMUS = (102, 103)     # SynthSegLabels.LEFT_ / RIGHT_HYPOTHALAMUS
+
+# The lateral geniculate nucleus from SynthSeg's labels (lgn_guess): in a frame of the subject's
+# own thalami (no registration; the same from birth to old age), the lateral-inferior pocket of
+# the thalamus, in its middle A-P band (behind it: the pulvinar), where the thalamus meets the
+# ventral diencephalon (the optic tract's entry) just above the hippocampus.
+LGN_ML, LGN_SI, LGN_AP = 0.55, 0.40, (0.12, 0.55)   # candidates: thalamus coordinates (0..1 over its
+                                                    # extent) lateral of, below, within
+LGN_ALPHA = 0.2         # the lateral tie-breaker: on the lateral (LGN), not the medial geniculate
+LGN_RADIUS = 0.14       # the LGN ball's radius, of the thalamus's A-P length (about 4 mm in an adult)
+LGN_REACH = 0.07        # ventral diencephalon this near the thalamus (of its A-P length; 2 mm in an
+                        # adult) are candidates too
+THOMAS_LGN = 9          # HIPS-THOMAS's label of the LGN (9-LGN)
+
+
+def _unit(v):
+    n = float(np.linalg.norm(v))
+    if n < 1e-9:
+        raise ValueError("lgn_guess: degenerate frame (two label centroids coincide)")
+    return np.asarray(v, float) / n
+
+
+def lgn_guess(lab, affine, side):
+    """Where ``side``'s ("left" / "right") LGN is, from SynthSeg labels ``lab`` (on their own
+    grid, ``affine``): {"point": world mm, "radius": mm, ...} (what was found, for the log).
+
+    The frame: medial-lateral from the other thalamus's centroid to this one's; superior from the
+    brainstem's centroid to both thalami's, orthogonal to it; anterior their cross product, the
+    sign putting the striatum ahead of the cerebellum.  Thalamus coordinates u: each axis over the
+    thalamus's own extent, 0..1.  Candidates: the thalamus, and the ventral diencephalon within
+    LGN_REACH L of it (L: the thalamus's A-P length), with u_ML > LGN_ML (lateral), u_SI < LGN_SI (inferior) and u_AP in LGN_AP
+    (the pulvinar's bulge behind left out).  The LGN's centre: the candidate nearest both the
+    hippocampus and the ventral diencephalon, (d_hippocampus + d_ventralDC) / L - LGN_ALPHA u_ML
+    least (tied ones: their centre), and its radius LGN_RADIUS L: all in proportion to the
+    subject's thalamus, whatever the head's size and pose.  A ValueError if a label is
+    missing or nothing is a candidate."""
+    from AFQ.nn.synthseg import SynthSegLabels as SL
+    from scipy.ndimage import distance_transform_edt
+
+    s = side.upper()
+    o = "RIGHT" if s == "LEFT" else "LEFT"
+    lab = np.asarray(lab)
+    want = dict(thal=[f"{s}_THALAMUS"], other=[f"{o}_THALAMUS"], vdc=[f"{s}_VENTRAL_DC"], hip=[f"{s}_HIPPOCAMPUS"],
+                stem=["BRAIN_STEM"], striatum=[f"{h}_{k}" for h in (s, o) for k in ("CAUDATE", "PUTAMEN")],
+                cerebellum=[f"{h}_CEREBELLUM_{k}" for h in (s, o) for k in ("CORTEX", "WHITE_MATTER")])
+    m = {k: np.isin(lab, [int(SL[n]) for n in v]) for k, v in want.items()}
+    for k, v in m.items():
+        if not v.any():
+            raise ValueError(f"lgn_guess ({side}): SynthSeg found no {' / '.join(want[k])}; give LGN masks "
+                             f"(--lgn, e.g. HIPS-THOMAS's) or pyAFQ's template optic radiations (--mni)")
+    world = lambda mask: nib.affines.apply_affine(affine, np.argwhere(mask))   # noqa: E731
+    cen = {k: world(v).mean(0) for k, v in m.items()}
+    e_ml = _unit(cen["thal"] - cen["other"])
+    up = world(m["thal"] | m["other"]).mean(0) - cen["stem"]
+    e_si = _unit(up - (up @ e_ml) * e_ml)
+    e_ap = np.cross(e_si, e_ml)
+    if (cen["striatum"] - cen["cerebellum"]) @ e_ap < 0:
+        e_ap = -e_ap
+    frame = np.stack([e_ml, e_ap, e_si])                       # rows: ML (lateral), AP (anterior), SI (up)
+    tw = world(m["thal"]) @ frame.T
+    lo, hi = tw.min(0), tw.max(0)
+    ext = np.maximum(hi - lo, 1e-6)
+    L = float(ext[1])
+    # candidates, in a box around this side's thalamus (the distances need nothing farther)
+    zooms = np.sqrt((np.asarray(affine)[:3, :3] ** 2).sum(0))
+    near = m["thal"] | m["vdc"] | m["hip"]
+    ijk = np.argwhere(near)
+    pad = np.ceil(10.0 / zooms).astype(int)
+    a, b = np.maximum(ijk.min(0) - pad, 0), np.minimum(ijk.max(0) + pad + 1, lab.shape)
+    box = tuple(slice(x, y) for x, y in zip(a, b))
+    d = {k: distance_transform_edt(~m[k][box], sampling=zooms) for k in ("thal", "vdc", "hip")}
+    cand = m["thal"][box] | (m["vdc"][box] & (d["thal"] <= LGN_REACH * L))
+    cijk = np.argwhere(cand)
+    u = (nib.affines.apply_affine(affine, cijk + a) @ frame.T - lo) / ext
+    ok = (u[:, 0] > LGN_ML) & (u[:, 2] < LGN_SI) & (u[:, 1] >= LGN_AP[0]) & (u[:, 1] <= LGN_AP[1])
+    if not ok.any():
+        raise ValueError(f"lgn_guess ({side}): no thalamus / ventral diencephalon voxel lateral, inferior and in "
+                         f"the middle A-P band of the thalamus; give LGN masks (--lgn) or use --mni")
+    cijk, u = cijk[ok], u[ok]
+    dh, dv = d["hip"][tuple(cijk.T)], d["vdc"][tuple(cijk.T)]
+    score = (dh + dv) / L - LGN_ALPHA * u[:, 0]
+    best = score <= score.min() + 1e-9                  # ties (a grid's): their centre, whatever the pose
+    point = nib.affines.apply_affine(affine, cijk[best] + a).mean(0)
+    tilt = float(np.degrees(np.arccos(np.clip(abs(e_si[2]), 0.0, 1.0))))
+    return dict(point=point, radius=LGN_RADIUS * L, ap_length=L, u=tuple(float(x) for x in u[best].mean(0)),
+                d_hippocampus=float(dh[best].mean()), d_ventral_dc=float(dv[best].mean()), candidates=int(ok.sum()),
+                tilt=tilt)
+
+
+def lgn_mask(guess, lab, affine, side):
+    """lgn_guess's ball on a grid (``lab``: SynthSeg's labels on it, ``affine``): its voxels whose
+    centres are within the radius of the centre and that are ``side``'s thalamus or ventral
+    diencephalon; at least the nearest of those to the centre."""
+    from AFQ.nn.synthseg import SynthSegLabels as SL
+
+    s = side.upper()
+    tissue = np.isin(lab, [int(SL[f"{s}_THALAMUS"]), int(SL[f"{s}_VENTRAL_DC"])])
+    if not tissue.any():
+        raise ValueError(f"lgn_mask ({side}): no {s} thalamus or ventral diencephalon on this grid")
+    ijk = np.argwhere(tissue)
+    dist = np.linalg.norm(nib.affines.apply_affine(affine, ijk) - guess["point"], axis=1)
+    keep = dist <= guess["radius"]
+    if not keep.any():
+        keep = dist == dist.min()
+    out = np.zeros(lab.shape, bool)
+    out[tuple(ijk[keep].T)] = True
+    return out
+
+
+def _lgn_given(lgn, ref_img):
+    """{"left", "right"} LGN masks on ``ref_img``'s grid from ``lgn``: a HIPS-THOMAS output folder
+    (left/thomasfull_L.nii.gz, right/thomasfull_R.nii.gz: label THOMAS_LGN), or (left, right)
+    masks or label images (label THOMAS_LGN if they hold it, else every nonzero voxel); each in
+    world space as pyAFQ's T1 (THOMAS's are on the image it was run on)."""
+    if isinstance(lgn, (str, Path)) and Path(lgn).is_dir():
+        d = Path(lgn)
+        files = [d / "left" / "thomasfull_L.nii.gz", d / "right" / "thomasfull_R.nii.gz"]
+    else:
+        files = [Path(f) for f in lgn]
+        if len(files) != 2:
+            raise ValueError(f"--lgn: a HIPS-THOMAS folder or two masks (left, right), not {lgn!r}")
+    out = {}
+    for side, f in zip(("left", "right"), files):
+        if not f.exists():
+            raise FileNotFoundError(f"--lgn: no {f}")
+        img = nib.load(str(f))
+        v = np.rint(np.asarray(img.dataobj)).astype(np.int32)
+        v = v[..., 0] if v.ndim == 4 else v
+        mask = (v == THOMAS_LGN) if (v == THOMAS_LGN).any() else (v != 0)
+        if not mask.any():
+            raise ValueError(f"--lgn: {f} holds no LGN voxel")
+        frac = _on_grid(nib.Nifti1Image(mask.astype(np.float32), img.affine), ref_img, order=1)
+        m = frac >= 0.5
+        if not m.any():                     # smaller than a voxel here: its likeliest voxel
+            m = frac == frac.max()
+        out[side] = m
+        log.info("%s LGN: %s (%d voxels there, %d on this grid)", side, f, int(mask.sum()), int(m.sum()))
+    return out
+
+
+def lgn_rois(afq, ref_img, lgn=None):
+    """{"left", "right"} LGN masks on ``ref_img``'s grid: ``lgn``'s (_lgn_given), or else
+    lgn_guess's on pyAFQ's SynthSeg (on its own grid, the T1's), as lgn_mask's balls."""
+    if lgn:
+        return _lgn_given(lgn, ref_img)
+    seg = afq.export("synthseg_model")
+    seg = nib.load(seg) if isinstance(seg, str) else seg
+    hi = np.rint(np.asarray(seg.dataobj)).astype(np.int32)
+    hi = hi[..., 0] if hi.ndim == 4 else hi
+    lab = _synthseg_on_grid(afq, ref_img)
+    out = {}
+    for side in ("left", "right"):
+        g = lgn_guess(hi, seg.affine, side)
+        out[side] = lgn_mask(g, lab, ref_img.affine, side)
+        log.info("%s LGN (SynthSeg, lgn_guess): centre (%.1f, %.1f, %.1f) mm, thalamus coordinates ML %.2f AP %.2f "
+                 "SI %.2f (of %d candidates), %.1f mm from the hippocampus, %.1f from the ventral diencephalon; "
+                 "radius %.1f mm (thalamus A-P %.1f mm; frame tilted %.0f deg from the image's z): %d voxels here",
+                 side, *g["point"], *g["u"], g["candidates"], g["d_hippocampus"], g["d_ventral_dc"], g["radius"],
+                 g["ap_length"], g["tilt"], int(out[side].sum()))
+    return out
 
 
 def _is_left(name, spec, x):
@@ -462,31 +652,43 @@ def synthseg_parcellated(afq, path=None):
     return img
 
 
-def synthseg_cst_for_pyafq(afq, bd, moments=False, out_dir=None):
-    """``bd`` (already pyafq_bd'd) with pyAFQ's own versions of the SynthSeg corticospinal tracts
-    (mpat.bundles.synthseg_cst_bd): their start / end masks from SynthSeg's parcellation
-    (synthseg_parcellated: run if it is not there yet) written on the DWI grid in MPAT's
-    folder, as subject-space ROIs pyAFQ's recognition reads (endpoints only, exact_endpoints: not
-    grown by dist_to_atlas, as MPAT's synthseg_tol_mm 0)."""
-    from .bundles import synthseg_cst_labels, synthseg_values
+def synthseg_ends_for_pyafq(afq, bd, moments=False, out_dir=None, lgn=None):
+    """``bd`` (already pyafq_bd'd) with pyAFQ's own versions of MPAT's SynthSeg-ended corticospinal
+    tracts and optic radiations (mpat.bundles.PYAFQ_SYNTHSEG_ENDS, those of them in ``bd``): their
+    start / end masks -- SynthSeg's parcellation (synthseg_parcellated: run if it is not there
+    yet), the LGN (lgn_rois) -- written on the DWI grid in MPAT's folder, as subject-space ROIs
+    pyAFQ's recognition reads (endpoints only, exact_endpoints: not grown by dist_to_atlas, as
+    MPAT's synthseg_tol_mm 0)."""
+    from .bundles import PYAFQ_SYNTHSEG_ENDS, SYNTHSEG_RULES, synthseg_values
 
+    names = [n for n in PYAFQ_SYNTHSEG_ENDS if n in bd]
+    if not names:
+        return bd
     out = mpat_dir(afq, moments, out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = str(out / Path(afq.kwargs["base_fname"]).name)
     seg = synthseg_parcellated(afq, parc_file_of(stem))
-    ref_path = afq.export("b0")
-    ref = nib.load(ref_path)
+    ref = nib.load(afq.export("b0"))
     ref = nib.Nifti1Image(np.zeros(ref.shape[:3], np.uint8), ref.affine)
     lab = np.rint(_on_grid(seg, ref, order=0)).astype(np.int32)
     lab = lab[..., 0] if lab.ndim == 4 else lab
+    lgns = None
     bd.resample_subject_to = ref
-    for side in ("Left", "Right"):
-        name = f"{side} Corticospinal"
+    for name in names:
+        r = SYNTHSEG_RULES[name]
+        key = re.sub(r"[^A-Za-z0-9]", "", name)
         entry = dict(cross_midline=False, space="subject", exact_endpoints=True)   # no 4 mm growth, as in MPAT
-        for k, labels in zip(("start", "end"), synthseg_cst_labels(side)):
-            f = f"{stem}_bundle-{side}Corticospinal_desc-synthseg{k}pyafq_mask.nii.gz"
-            m = np.isin(lab, synthseg_values(labels)).astype(np.uint8)
-            nib.save(nib.Nifti1Image(m, ref.affine), f)
+        for k in ("start", "end"):
+            if r.get("lgn") == k:
+                if lgns is None:
+                    lgns = lgn_rois(afq, ref, lgn)
+                m = lgns["left" if name.startswith("Left") else "right"]
+            elif r.get(f"{k}_synthseg"):
+                m = np.isin(lab, synthseg_values(r[f"{k}_synthseg"]))
+            else:
+                continue
+            f = f"{stem}_bundle-{key}_desc-synthseg{k}pyafq_mask.nii.gz"
+            nib.save(nib.Nifti1Image(m.astype(np.uint8), ref.affine), f)
             log.info("%s %s for pyAFQ: %s (%d voxels)", name, k, f, int(m.sum()))
             entry[k] = f
         bd[name] = entry
@@ -507,14 +709,14 @@ def _thalami_if_synthseg(afq, sh_img, synthseg_thalamus):
     pve = afq.kwargs.get("pve")
     from_synthseg = pve is None or (isinstance(pve, str) and "synthseg" in pve.lower())
     use = synthseg_thalamus and from_synthseg
-    why = "--mni-thalamus" if not synthseg_thalamus else f"pve={pve if isinstance(pve, str) else type(pve).__name__}"
+    why = "--mni" if not synthseg_thalamus else f"pve={pve if isinstance(pve, str) else type(pve).__name__}"
     log.info("thalamic start / end ROIs: %s", "SynthSeg's thalami wherever the template's thalamus is used"
              if use else f"the template's ({why})")
     return _subject_thalami(afq, sh_img) if use else None
 
 
 def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midline=(), fornix=True,
-              ends_only=False):
+              ends_only=False, mni=False, lgn=None):
     """bundle_specs_iter, writing each bundle's ROI masks as it goes: start / end, the include
     ROIs (labelled 1, 2, ... in pyAFQ's order) and the exclude ROIs (without the other
     hemisphere, which cross_midline=False bundles exclude too).  A mask a bundle no longer has
@@ -527,7 +729,7 @@ def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midl
         bd = afq.export("bundle_dict")
         bundles = list(bundles)
         for n in list(bundles):
-            for m in rules(bd, n)["subtract"]:
+            for m in rules(bd, n, mni=mni)["subtract"]:
                 key = re.sub(r"[^A-Za-z0-9]", "", m)
                 if m not in bundles and not Path(f"{stem}_bundle-{key}_desc-density_map.nii.gz").exists():
                     bundles.append(m)
@@ -535,7 +737,7 @@ def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midl
     for spec in bundle_specs_iter(afq, sh_img, transient, bundles, thalamus=thalamus, no_midline=no_midline,
                                   fornix=fornix,
                                   hypo_file=f"{stem}_model-synthseg2hypo_dseg.nii.gz",
-                                  parc_file=parc_file_of(stem), ends_only=ends_only):
+                                  parc_file=parc_file_of(stem), ends_only=ends_only, mni=mni, lgn=lgn):
         b = f"{stem}_bundle-{re.sub(r'[^A-Za-z0-9]', '', spec['name'])}"
         save = lambda m, desc: nib.save(nib.Nifti1Image(np.asarray(m, np.uint8), sh_img.affine),  # noqa: E731
                                         f"{b}_desc-{desc}_mask.nii.gz")
@@ -594,8 +796,8 @@ def subtract_densities(afq, out, names):
                  100 * float(d.sum()) / max(before, 1e-300))
 
 
-def write_rois(afq, bundles=None, moments=False, synthseg_thalamus=True, no_midline=(), page=True,
-               out_dir=None, fornix=True, ends_only=False):
+def write_rois(afq, bundles=None, moments=False, mni=False, no_midline=(), page=True,
+               out_dir=None, fornix=True, ends_only=False, lgn=None):
     """Write the bundles' ROI masks as the solves would use them -- start / end, include /
     exclude, and the gates the include ROIs become (mpat.gates), with the ends cut or made --
     without solving anything, and a viewer page showing them.  A bundle with no run outputs in
@@ -606,17 +808,19 @@ def write_rois(afq, bundles=None, moments=False, synthseg_thalamus=True, no_midl
     from .viewer import save_html
 
     sh_img = nib.load(afq.export(f"{afq.export('tracking_params')['odf_model'].lower()}_params"))
-    transient, _, _ = tissue_labels(sh_img, nib.load(afq.export("pve_internal")), nib.load(afq.export("brain_mask")))
+    transient, absorb, _ = tissue_labels(sh_img, nib.load(afq.export("pve_internal")),
+                                         nib.load(afq.export("brain_mask")))
     out = mpat_dir(afq, moments, out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = str(out / Path(afq.kwargs["base_fname"]).name)
     done = bundle_files(out)
     names = list(bundles or afq.export("bundle_dict"))
-    thal = _thalami_if_synthseg(afq, sh_img, synthseg_thalamus)
+    thal = _thalami_if_synthseg(afq, sh_img, not mni)
     zooms = sh_img.header.get_zooms()[:3]
     shown = []
-    for spec in roi_specs(afq, sh_img, transient, stem, names, thal, no_midline, fornix, ends_only=ends_only):
-        spec = apply_gates(spec, transient, zooms, stem, sh_img.affine)
+    for spec in roi_specs(afq, sh_img, transient, stem, names, thal, no_midline, fornix, ends_only=ends_only,
+                          mni=mni, lgn=lgn):
+        spec = apply_gates(spec, transient, zooms, stem, sh_img.affine, end_tissue=np.isin(absorb, VALID_ENDS))
         key = re.sub(r"[^A-Za-z0-9]", "", spec["name"])
         if key not in done:
             nib.save(nib.Nifti1Image(np.zeros(transient.shape, np.float32), sh_img.affine),
@@ -677,8 +881,7 @@ def visualize(out, stem, bundles, fodf=None, t1=None, rois=False, colormap=None,
     colour map of the density on every page (default actc; e.g. "turbo", "hot"; "bundle": one
     hue per bundle).  ``all_bundles``: the
     bundles of the collage and the all-bundles page (default ``bundles``); per-bundle pages are
-    written for ``bundles``.  ``collage``: False leaves out the MIP collage (a --yeh-atlas run has its own
-    montage).
+    written for ``bundles``.  ``collage``: False leaves out the MIP collage.
     Failures are logged, not raised: the bundles are already on disk."""
     from .collage import write_collage
     from .core import bundle_files
@@ -846,13 +1049,14 @@ def _bytes(x):
 
 
 def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angle=35.0, double_odf=True,
-        cores=True, viz=True, synthseg_thalamus=True, max_length=250.0, viz_rois=True,
+        cores=True, viz=True, mni=False, max_length=250.0, viz_rois=True,
         no_midline=(), out_dir=None, verbose=False, fornix=True, flux=False,
         fixels=False, viz_colormap=None, ptt=False, step=1.0, stop_mass=None, fod_thresh=None,
         fod_power=None, curv_sigma=None, probe_radius=None, sift2=False, arbor=False,
         arbor_branches=5, save_transitions=False, live=None, ends_only=False, movie=None,
-        yeh_atlas=None, yeh_tau=0.3, yeh_alpha=1.0, yeh_trust=0.1, flowlines=0, flowline_spacing=None,
-        flowline_continue_floor=1e-4, flowline_formats=("trk",)):
+        flowlines=0, flowline_spacing=None,
+        flowline_continue_floor=1e-4, flowline_formats=("trk",), flowline_seed="bundle", flowline_floor=1e-3,
+        flowline_weights=False, lgn=None):
     """Segment pyAFQ's bundles with MPAT.
 
     afq         ``ParticipantAFQ`` or ``GroupAFQ`` (every participant in turn)
@@ -893,10 +1097,14 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                 ``mpat.live.LiveView``.  The backward and forward solves of each group are then
                 advanced together (mpat.solve.Interleaved), so a bundle is drawn from the first
                 steps and fills in; the results are the same to the tolerance
-    synthseg_thalamus  with pyAFQ's SynthSeg tissue (pve unset or "synthseg"), a template start / end
-                ROI that is the thalamus is replaced by SynthSeg's thalamus (see bundle_specs)
-    ends_only   drop the bundles' include ROIs (waypoints); the optic radiations then end in the
-                LGN's eighth of the thalamus (bundle_specs_iter)
+    mni         pyAFQ's template ends throughout: its corticospinal tracts, optic radiations and
+                temporal callosal bundle as pyAFQ defines them, not with SynthSeg's ends
+                (mpat.bundles.SYNTHSEG_RULES), and its thalamic ROIs as they are, not SynthSeg's
+                thalami (with pyAFQ's SynthSeg tissue: pve unset or "synthseg"; see bundle_specs)
+    lgn         the optic radiations' LGN: a HIPS-THOMAS output folder or (left, right) masks on
+                pyAFQ's T1 (default: SynthSeg's guess, mpat.afq.lgn_guess)
+    ends_only   drop the bundles' include ROIs (waypoints); with mni, the optic radiations then end
+                in the LGN's eighth of the template thalamus (bundle_specs_iter)
     Every include ROI is a gate and the ends are cut to (or made on) the gates' outer sides
     (mpat.gates.gate_spec): one avoid set per bundle, two end kinds (voxels in both the start and
     the end ROI taken out of both), so 2 columns instead of 2^n x 2 or 3.
@@ -928,10 +1136,6 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     arbor       also extract and write 3-D multi-branch cross-section ridge arbors
                 (<stem>_bundle-<Name>_desc-arbor.{trx,json,tsv}) for each bundle.
     arbor_branches  maximum cortical endpoint branches per side for arbor extraction (default 5).
-    yeh_atlas   (maps folder, streamlines folder or None), or True / () to download them to ~/AFQ_data
-                the first time: instead of pyAFQ's bundles, one solve in the union of Yeh's HCP1065
-                tracts, split among them afterwards (mpat.yeh.split_chain); yeh_tau, yeh_alpha,
-                yeh_trust: as mpat.galerkin.run.  Not with fixels, arbor or sift2
     save_transitions  persist transition probabilities: False/None (default), "odx" (or True)
                 for <stem>_desc-transitions_dwimap.odx, "nifti" for 4-D NIfTI + codi/coasy maps,
                 or "both".
@@ -939,15 +1143,15 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     import numba
 
     if hasattr(afq, "pAFQ_list"):
-        kw = dict(cores=cores, viz=viz, synthseg_thalamus=synthseg_thalamus, max_length=max_length,
+        kw = dict(cores=cores, viz=viz, mni=mni, lgn=lgn, max_length=max_length,
                   viz_rois=viz_rois, no_midline=no_midline,
                   verbose=verbose, fornix=fornix, flux=flux, fixels=fixels, viz_colormap=viz_colormap,
                   ptt=ptt, step=step, stop_mass=stop_mass, fod_thresh=fod_thresh, fod_power=fod_power,
                   curv_sigma=curv_sigma, probe_radius=probe_radius, sift2=sift2, arbor=arbor,
                   arbor_branches=arbor_branches, save_transitions=save_transitions, live=live,
-                  ends_only=ends_only, movie=movie, yeh_atlas=yeh_atlas, yeh_tau=yeh_tau, yeh_alpha=yeh_alpha,
-                  yeh_trust=yeh_trust, flowlines=flowlines, flowline_spacing=flowline_spacing,
-                  flowline_continue_floor=flowline_continue_floor, flowline_formats=flowline_formats)
+                  ends_only=ends_only, movie=movie, flowlines=flowlines, flowline_spacing=flowline_spacing,
+                  flowline_continue_floor=flowline_continue_floor, flowline_formats=flowline_formats,
+                  flowline_seed=flowline_seed, flowline_floor=flowline_floor, flowline_weights=flowline_weights)
         return {f"sub-{s}_ses-{t}": run(p, n_proc, max_mem, bundles, moments, tol, angle, double_odf, **kw,
                                         out_dir=out_dir and str(Path(out_dir) / f"sub-{s}" / f"ses-{t}"))
                 for s, t, p in zip(afq.valid_sub_list, afq.valid_ses_list, afq.pAFQ_list)}
@@ -966,33 +1170,17 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     nib.save(nib.Nifti1Image(dseg, sh_img.affine), f"{stem}_desc-mpat_dseg.nii.gz")
     # pyAFQ's tissue from SynthSeg: its thalami stand in for the template's thalamic ROIs
     with clock("pyAFQ inputs"):
-        thal = _thalami_if_synthseg(afq, sh_img, synthseg_thalamus)
-
-    yeh_run = yeh_atlas is not None and yeh_atlas is not False
-    if yeh_run:
-        from . import yeh
-
-        for what, on in (("fixels", fixels), ("arbor", arbor), ("sift2", sift2)):
-            if on:
-                log.warning("--yeh-atlas: %s not applied (the union and its split only)", what)
-        fixels = arbor = sift2 = False
-        maps_dir, trk_dir = (list(yeh_atlas) + [None, None])[:2] if not isinstance(yeh_atlas, bool) else (None, None)
-        if bundles:
-            log.warning("--yeh-atlas: one solve in the atlas's union; the bundle names are not used")
-        with clock("yeh atlas"):
-            yW, yunion, ynames = yeh.atlas_for(afq, maps_dir, trk_dir, sh_img, str(out / "yeh_atlas"), tau=yeh_tau)
+        thal = _thalami_if_synthseg(afq, sh_img, not mni)
 
     def specs():
-        if yeh_run:
-            yield yeh.union_spec(transient, yunion)
-            return
         # each bundle's ROIs warped just before its group is solved, its ROI masks written then
         # (the solve keeps what it needs, so the ROIs can go)
         for spec in roi_specs(afq, sh_img, transient, stem, bundles, thal, no_midline, fornix,
-                              ends_only=ends_only):
+                              ends_only=ends_only, mni=mni, lgn=lgn):
             from .gates import apply_gates      # include ROIs as gates, ends on their outer sides: no avoid sets
 
-            spec = apply_gates(spec, transient, sh_img.header.get_zooms()[:3], stem, sh_img.affine)
+            spec = apply_gates(spec, transient, sh_img.header.get_zooms()[:3], stem, sh_img.affine,
+                               end_tissue=np.isin(absorb, VALID_ENDS))
             yield spec
 
     cfg = ChainConfig(
@@ -1093,16 +1281,8 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
 
         movies = ChainMovies(chain, sh_img.affine, transient, frames=int(movie))
 
-    ytracts = []
-
     def on_result(res):
         write(res)
-        if yeh_run:             # the union's split: each tract written as any bundle
-            with clock("yeh split"):
-                for t, r in yeh.split_chain(res, chain, sh_rows, yW, ynames, atlas_dir=str(out / "yeh_atlas"),
-                                            alpha=yeh_alpha, kappa=yeh_trust).items():
-                    write(r, movie=False)
-                    ytracts.append(t)
 
     def write(res, movie=True):
         name = re.sub(r"[^A-Za-z0-9]", "", res.name)
@@ -1130,19 +1310,23 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             res.info["quantification"] = qb.summary
         if res.current is not None and flowlines:
             # up to N streamlines along the bundle's current, spread evenly, weighted to its density (mpat.flowlines)
+            from .flowlines import colorflow
             from .flowlines import flowlines as _flowlines
 
             zooms = np.asarray(sh_img.header.get_zooms()[:3], np.float64)
             cur = np.zeros(chain.shape + (3,), np.float32)
             cur[tuple((np.stack(np.unravel_index(chain.t_lin, chain.pshape), 1) - 1).T)] = res.current * zooms
             maps["current"] = (cur, "dwimap")
+            maps["colorflow"] = (colorflow(cur), "dwimap")
             sm, em = (np.asarray(m, bool) for m in (res.start_mask, res.end_mask))
             launch, target = (sm, em) if res.info.get("current_toward") == "end" else (em, sm)
             with clock("flowlines"):
-                _flowlines(dict(density=maps["density"][0], current=cur, launch=launch, target=target), zooms,
+                _flowlines(dict(density=maps["density"][0], current=cur, launch=launch, target=target,
+                                toward=res.info.get("current_toward"), pve=afq.export("pve_internal")), zooms,
                            sh_img.affine, b, n=int(flowlines), save_fields=False,
                            spacing=flowline_spacing, continue_floor=flowline_continue_floor,
-                           formats=tuple(flowline_formats))
+                           formats=tuple(flowline_formats), seed=flowline_seed, floor=flowline_floor,
+                           weights=flowline_weights)
             res.current = None
         res.start_mask = None
         res.end_mask = None
@@ -1222,14 +1406,13 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             write_fixels(chain, sh, results, launches, f"{stem}_desc-mpat_fixels", sh_img.affine, tol, budget,
                          on_trapped=trapped, lobes=lobes, whole=whole)
     write_table(stem, rows)
-    if rows and not yeh_run:
+    if rows:
         with clock("subtractions"):
             subtract_densities(afq, out, list(results))
-    ykeys = [re.sub(r"[^A-Za-z0-9]", "", t) for t in ytracts]
     if cores and rows:
         from .core import write_cores
         with clock("cores"):
-            write_cores(out, only=set(ykeys) if yeh_run else None)
+            write_cores(out)
     if arbor:
         from .branches import write_arbors
         with clock("arbors"):
@@ -1240,18 +1423,8 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             t1 = afq.export("t1_masked")
         except Exception:  # noqa: BLE001 -- the collage falls back to the tissue labels
             t1 = None
-        if yeh_run and ykeys:            # the tracts (the union is their sum): the montage and the pages
-            from .yeh_montage import montages
-
-            try:
-                log.info("montages: %s", ", ".join(montages(stem, ytracts, t1=t1, fallback=sh_path)))
-            except Exception as err:  # noqa: BLE001
-                log.warning("montage not written: %s", err)
-            visualize(out, stem, ykeys, sh_path, t1=t1, rois=False, colormap=viz_colormap, all_bundles=ykeys,
-                      collage=False)
-        else:
-            visualize(out, stem, [re.sub(r"[^A-Za-z0-9]", "", n) for n in results], sh_path, t1=t1, rois=viz_rois,
-                      colormap=viz_colormap, all_bundles=bundles_on_disk(afq, out))
+        visualize(out, stem, [re.sub(r"[^A-Za-z0-9]", "", n) for n in results], sh_path, t1=t1, rois=viz_rois,
+                  colormap=viz_colormap, all_bundles=bundles_on_disk(afq, out))
         clock.add("viz", time.perf_counter() - t_viz)
     clock.report("MPAT time per stage", time.time() - t0)
     log.info("MPAT: %d bundles in %.0fs -> %s", len(results), time.time() - t0, out)

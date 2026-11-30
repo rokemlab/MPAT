@@ -67,27 +67,15 @@ def main(argv=None):
                         "(default): from every voxel, grey matter too, as DIPY's trackers; wm: from the white "
                         "matter's voxels; off: every bin of a voxel has the voxel's fODF.  One bin per voxel: its "
                         "fODF either way")
-    p.add_argument("--yeh-atlas", nargs="*", metavar="DIR",
-                   help="instead of pyAFQ's bundles, one solve (Galerkin's or the chain's) in the union of Yeh's HCP1065 tracts, split "
-                        "among them afterwards (mpat.yeh).  No folders: Yeh's release is downloaded the first time to "
-                        "~/AFQ_data (hcp1065_prob_coverage_nifti, hcp1065_avg_tracts_trk); or MAPS (the tracts' "
-                        "probability maps, NIfTI) and optionally TRK (the atlas streamlines: each tract's directions).  "
-                        "The atlas is moved by pyAFQ's registration and cached in <out>/yeh_atlas")
-    p.add_argument("--yeh-tau", type=float, default=0.3,
-                   help="--yeh-atlas: probability above which a tract's membership is 1 (gliding to 0 below)")
-    p.add_argument("--yeh-alpha", type=float, default=1.0,
-                   help="--yeh-atlas: the split's sharpness: shares w_t^alpha / sum (large: nearest tract)")
-    p.add_argument("--yeh-trust", type=float, default=0.1,
-                   help="--yeh-atlas: the split trusts a tract's atlas direction fully where its streamlines' support "
-                        "reaches this x its typical dense support, not at all where there are none")
     p.add_argument("--flowlines", "--galerkin-flowlines", dest="flowlines", nargs="?", type=int, const=100000,
-                   default=0, metavar="N",
-                   help="experimental: per bundle, up to N streamlines (default 100000) along its current -- the net "
+                   default=100000, metavar="N",
+                   help="per bundle, up to N streamlines (default 100000; 0: none, and no current) along its "
+                        "current -- the net "
                         "flow of its walkers from one end to the other -- seeded evenly over the bundle (where the "
                         "fewest lines have been), each weighted so that together they reproduce its density map "
                         "(the .trk's per-streamline 'weight'): <bundle>_desc-currentlines_tractography.trk, the "
                         "current (_desc-current_dwimap) and a summary with the weights' fit (_desc-flowlines.json).  "
-                        "With --galerkin, from the round launched at its smaller end.  Lines again from the written "
+                        "With --galerkin, every round's, pointed from its smaller end.  Lines again from the written "
                         "fields, any number, without solving: python -m mpat.flowlines")
     p.add_argument("--flowlines-spacing", dest="flowline_spacing", type=float, default=None, metavar="MM",
                    help="--flowlines: about one line per MM x MM of each voxel's cross-section, then stop (fewer "
@@ -95,6 +83,16 @@ def main(argv=None):
     p.add_argument("--flowlines-continue-floor", dest="flowline_continue_floor", type=float, default=1e-4,
                    metavar="F", help="--flowlines: lines go on while one of the 8 voxels around them has at least F x "
                                      "the density's peak (or is an end ROI's); seeds need 1e-3 (default 1e-4)")
+    p.add_argument("--flowlines-seed", dest="flowline_seed", choices=("bundle", "ends", "start", "end"),
+                   default="bundle",
+                   help="--flowlines: seeds evenly over the bundle (default), over its voxels next to either end "
+                        "ROI (the same lines through each, whatever its density above the floor), or next to its "
+                        "start / end ROI only")
+    p.add_argument("--flowlines-weights", dest="flowline_weights", action="store_true",
+                   help="--flowlines: fit each line's weight (the TRK / TRX \"weight\") so "
+                        "that the lines reproduce the density (slower; default: no weights, the lines alone)")
+    p.add_argument("--flowlines-floor", dest="flowline_floor", type=float, default=1e-3, metavar="F",
+                   help="--flowlines: seeds only where the density is at least F x its peak (default 1e-3)")
     p.add_argument("--flowlines-format", dest="flowline_formats", nargs="+", choices=("trk", "trx"),
                    default=["trk"], help="--flowlines: the lines' file format(s), e.g. trx, or trk trx (default trk)")
     p.add_argument("--galerkin-steer", type=float, default=0.0, metavar="S",
@@ -144,6 +142,18 @@ def main(argv=None):
                         "the backwards when it times the all-halves forward's visits there is below FRAC x that end "
                         "kind's arrivals (default 1e-9; 0: never).  What is dropped is tallied and logged: a bound "
                         "on the arrivals (streamlines) lost")
+    p.add_argument("--galerkin-batch", type=_batch, default="auto", metavar="N|auto",
+                   help="--galerkin: solve several bundles at once, every round (launched from each end) a channel "
+                        "of the same steps (mpat.channels; the same results; the turns at points compute each "
+                        "point's fODF once for several solves).  auto (default): as many as fit in the GPU's free "
+                        "memory, the bundles kept to one side together on that hemisphere's white matter, the "
+                        "others on all of it.  N: at most N a batch.  0 or 1: one bundle at a time.  "
+                        "--galerkin-bins 1, launched bundles; not with --live, --movie or "
+                        "--galerkin-rounds-separately (then one at a time)")
+    p.add_argument("--galerkin-rounds-separately", action="store_true",
+                   help="--galerkin: solve each bundle's rounds (launched from each end) one after the other, a "
+                        "round's GPU memory at a time.  Default: together, as channels of one batch (the same "
+                        "results, faster) whenever 2 fit on the GPU")
     p.add_argument("--galerkin-soft-max-len", type=float, default=0.0, metavar="MM",
                    help="--galerkin: a soft maximum streamline length (default 0: none): each bundle's walkers move "
                         "only within MM of both its start and its end ROI, where every streamline no longer than MM "
@@ -162,11 +172,23 @@ def main(argv=None):
                         "wavefront.  Never an end's probability on its own")
     p.add_argument("--ends-only", "--galerkin-ends-only", dest="ends_only", action="store_true",
                    help="drop the bundles' include ROIs (waypoints): start / end ROIs, exclusions and the "
-                        "hemisphere still apply; the optic radiations' "
+                        "hemisphere still apply; with --mni, the optic radiations' template "
                         "thalamic end is then cut to its lateral-posterior-inferior eighth (the LGN's).  For "
                         "every solver, and for --rois-only")
-    p.add_argument("--mni-thalamus", action="store_true",
-                   help="keep the template's thalamic start / end ROIs (default: SynthSeg's thalami)")
+    p.add_argument("--mni", action="store_true",
+                   help="pyAFQ's template (MNI) ends throughout.  Default: the subject's own from SynthSeg -- the "
+                        "corticospinal tracts from the precentral, paracentral and postcentral cortex to the "
+                        "brainstem, the optic radiations from the LGN (--lgn) to the pericalcarine, cuneus "
+                        "and lingual cortex, the temporal callosal bundle between the temporal lobes, and SynthSeg's thalami "
+                        "for the template's thalamic ROIs; pyAFQ's waypoints and exclusions kept, but for the optic "
+                        "radiations, which are their ends alone (mpat.bundles.SYNTHSEG_RULES).  The hippocampal cingulum's and the fornix's SynthSeg "
+                        "ends stay either way (pyAFQ has none).  SynthSeg's cortical parcellation and "
+                        "hypothalamus models run once per subject (<stem>_model-synthseg2parc_dseg.nii.gz)")
+    p.add_argument("--lgn", nargs="+", default=None, metavar="PATH",
+                   help="the optic radiations' LGN: a HIPS-THOMAS output folder (left/thomasfull_L.nii.gz, "
+                        "right/thomasfull_R.nii.gz, label 9) or two masks, left and right, in pyAFQ's T1's world "
+                        "space.  Default: guessed from SynthSeg's thalamus, ventral diencephalon and hippocampus "
+                        "(mpat.afq.lgn_guess)")
     p.add_argument("--no-viz", action="store_true",
                    help="skip the collage and viewer pages (written by default)")
     p.add_argument("--no-midline", nargs="+", default=(), metavar="BUNDLE",
@@ -174,12 +196,6 @@ def main(argv=None):
     p.add_argument("--no-fornix-exclude", action="store_true",
                    help="the anterior thalamic radiations as pyAFQ defines them, without the default exclusion "
                         "of the fornix / septum on the midline (MNI box x -3..3, y -28..15, z -5..22 mm)")
-    p.add_argument("--synthseg-cst", action="store_true",
-                   help="corticospinal tracts with SynthSeg endpoints: precentral, paracentral and postcentral "
-                        "cortex to the brainstem, with pyAFQ's own include and exclude ROIs and midline rule "
-                        "(mpat.bundles.synthseg_cst_bd; its waypoints as gates); runs SynthSeg's "
-                        "cortical parcellation and hypothalamus models once per subject if not done yet "
-                        "(<stem>_model-synthseg2parc_dseg.nii.gz); with --pyafq, pyAFQ gets the same ends")
     p.add_argument("--pyafq", action="store_true",
                    help="also run pyAFQ's own pipeline (tractography, segmentation, profiles; export_all) "
                         "on the same ParticipantAFQ, for comparison: same inputs, kwargs and derivatives")
@@ -223,8 +239,14 @@ def main(argv=None):
                         "AFQ.definitions image / mapping classes in scope, e.g. "
                         "'dict(bundle_info=abd.baby_bd(), brain_mask_definition=BabyBrainMask())'")
     a = p.parse_args(argv)
-    if a.yeh_atlas and len(a.yeh_atlas) > 2:
-        p.error("--yeh-atlas: MAPS [TRK]")
+    if a.lgn is not None:
+        if a.mni:
+            p.error("--lgn: the SynthSeg optic radiations' LGN; --mni uses pyAFQ's template thalamus instead")
+        if len(a.lgn) == 1 and not os.path.isdir(a.lgn[0]):
+            p.error(f"--lgn: {a.lgn[0]} is not a HIPS-THOMAS output folder; or give two masks, left and right")
+        if len(a.lgn) > 2:
+            p.error("--lgn: a HIPS-THOMAS output folder, or two masks (left, right)")
+        a.lgn = a.lgn[0] if len(a.lgn) == 1 else tuple(a.lgn)
     if a.galerkin:
         from .galerkin import parse_step
 
@@ -250,10 +272,7 @@ def main(argv=None):
     if "bundle_info" not in kwargs:              # MPAT's bundles: pyAFQ's defaults + the HCC + the fornix
         from .bundles import mpat_bd
 
-        kwargs["bundle_info"] = mpat_bd(synthseg_cst=a.synthseg_cst)
-    elif a.synthseg_cst:
-        p.error("--synthseg-cst replaces the CSTs of MPAT's default bundles; with your own bundle_info, "
-                "add mb.synthseg_cst_bd() to it instead")
+        kwargs["bundle_info"] = mpat_bd()
     if "tracking_params" in kwargs:
         if "odf_model" not in kwargs["tracking_params"]:
             kwargs["tracking_params"]["odf_model"] = "CSD"
@@ -271,9 +290,8 @@ def main(argv=None):
         a.out_dir = os.path.join(a.output_dir, "mpat-galerkin")
     afq = ParticipantAFQ(a.dwi, a.bval, a.bvec, a.t1, a.output_dir, **kwargs)
     if a.rois_only:
-        page = write_rois(afq, a.bundles, a.moments, synthseg_thalamus=not a.mni_thalamus, no_midline=a.no_midline,
-                          out_dir=a.out_dir,
-                          fornix=not a.no_fornix_exclude, ends_only=a.ends_only)
+        page = write_rois(afq, a.bundles, a.moments, mni=a.mni, no_midline=a.no_midline, out_dir=a.out_dir,
+                          fornix=not a.no_fornix_exclude, ends_only=a.ends_only, lgn=a.lgn)
         logging.getLogger("mpat").info("ROI page: %s", page)
         return
     if a.viz_only:
@@ -283,7 +301,7 @@ def main(argv=None):
     if a.n_proc is None:
         p.error("--n-proc is required (except with --rois-only or --viz-only)")
     run(afq, a.n_proc, a.max_mem, a.bundles, a.moments, a.tol, a.angle, not a.single_odf, viz=not a.no_viz,
-        synthseg_thalamus=not a.mni_thalamus,
+        mni=a.mni, lgn=a.lgn,
         max_length=a.max_length, viz_rois=a.viz_rois, no_midline=a.no_midline,
         out_dir=a.out_dir, verbose=a.verbose,
         fornix=not a.no_fornix_exclude, flux=a.flux, fixels=a.fixels, viz_colormap=a.colormap,
@@ -292,21 +310,32 @@ def main(argv=None):
         sift2=a.sift2, arbor=a.arbor, arbor_branches=a.arbor_branches,
         save_transitions=a.save_transitions or False,
         live=a.live, ends_only=a.ends_only,
-        movie=a.movie, yeh_atlas=a.yeh_atlas, yeh_tau=a.yeh_tau, yeh_alpha=a.yeh_alpha, yeh_trust=a.yeh_trust,
+        movie=a.movie,
         flowlines=a.flowlines, flowline_spacing=a.flowline_spacing,
-        flowline_continue_floor=a.flowline_continue_floor, flowline_formats=tuple(a.flowline_formats))
+        flowline_continue_floor=a.flowline_continue_floor, flowline_formats=tuple(a.flowline_formats),
+        flowline_seed=a.flowline_seed, flowline_floor=a.flowline_floor, flowline_weights=a.flowline_weights)
     if a.pyafq:   # pyAFQ's recognition: MPAT's rules removed, MPAT-only bundles (fornix) dropped
         from .bundles import pyafq_bd
 
         bd = pyafq_bd(kwargs["bundle_info"])
-        if a.synthseg_cst:     # pyAFQ reads the SynthSeg CST's ends as subject-space masks
-            from .afq import synthseg_cst_for_pyafq
+        if not a.mni:     # pyAFQ reads the SynthSeg CSTs' and optic radiations' ends as subject-space masks
+            from .afq import synthseg_ends_for_pyafq
 
-            bd = synthseg_cst_for_pyafq(afq, bd, a.moments, a.out_dir)
+            bd = synthseg_ends_for_pyafq(afq, bd, a.moments, a.out_dir, lgn=a.lgn)
         logging.getLogger("mpat").info("pyAFQ's own pipeline on the same inputs (%d bundles) -> %s",
                                        len(bd), a.output_dir)
         ParticipantAFQ(a.dwi, a.bval, a.bvec, a.t1, a.output_dir,
                        **dict(kwargs, bundle_info=bd)).export_all(viz=not a.no_viz)
+
+
+def _batch(text):
+    """--galerkin-batch: "auto" or a whole number."""
+    if str(text).strip().lower() == "auto":
+        return "auto"
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"auto or a whole number, not {text!r}") from None
 
 
 def afq_kwargs(text):

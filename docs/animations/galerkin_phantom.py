@@ -103,8 +103,8 @@ def model(ph, points):
 # ------------------------------------------------------------------ cached solves
 def _source_hash():
     h = hashlib.sha1()
-    for f in ("galerkin.py", "_warp_galerkin.py"):
-        h.update((SRC / f).read_bytes())
+    for f in [SRC / "galerkin.py", *sorted((SRC / "_warp").glob("*.py"))]:
+        h.update(f.read_bytes())
     h.update((TESTS / "galerkin_mc.py").read_bytes())
     h.update(Path(__file__).read_bytes())
     return h.hexdigest()[:12]

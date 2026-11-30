@@ -154,3 +154,6 @@ def test_cli_afq_kwargs():
         afq_kwargs("[1, 2]")                                 # not a dict
     with pytest.raises(SystemExit):
         afq_kwargs("this is not python")
+
+
+

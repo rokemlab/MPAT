@@ -1,0 +1,3212 @@
+{
+  "bundles_dir": "/home/john/AFQ_data/ixi_out/bundles",
+  "labels_path": "/home/john/AFQ_data/ixi_out/mpat_cc/brainparc_dseg.nii.gz",
+  "max_gm_distance_mm": 4.0,
+  "sanity_check": {
+    "bundle": "LeftArcuate",
+    "n_sampled_points": 288407,
+    "cerebral_wm_share_pct": 98.64,
+    "passed": true
+  },
+  "insula_planes": {
+    "Left": {
+      "fs_id": 1035,
+      "n_voxels": 6088,
+      "centroid_mm": [
+        -35.4,
+        0.38,
+        -0.34
+      ],
+      "normal_lateral": [
+        -0.995,
+        0.0787,
+        -0.0615
+      ],
+      "y_range_mm": [
+        -30.0,
+        25.0
+      ]
+    },
+    "Right": {
+      "fs_id": 2035,
+      "n_voxels": 6168,
+      "centroid_mm": [
+        34.11,
+        2.53,
+        -1.46
+      ],
+      "normal_lateral": [
+        0.9303,
+        0.0248,
+        -0.366
+      ],
+      "y_range_mm": [
+        -26.0,
+        24.0
+      ]
+    }
+  },
+  "insula_relations": {
+    "LeftArcuate": {
+      "n_streamlines": 25790,
+      "n_in_insula_y_range": 25790,
+      "pct_in_insula_y_range": 100.0,
+      "insula_y_range_mm": [
+        -30.0,
+        25.0
+      ],
+      "insula_centroid_mm": [
+        -35.4,
+        0.38,
+        -0.34
+      ],
+      "insula_normal_lateral": [
+        -0.995,
+        0.0787,
+        -0.0615
+      ],
+      "mostly_medial_pct": 28.53,
+      "mostly_lateral_pct": 70.79,
+      "medial_lateral_tie_pct": 0.68,
+      "mostly_above_pct": 99.67,
+      "mostly_below_pct": 0.29,
+      "above_below_tie_pct": 0.04
+    },
+    "RightArcuate": {
+      "n_streamlines": 16213,
+      "n_in_insula_y_range": 16213,
+      "pct_in_insula_y_range": 100.0,
+      "insula_y_range_mm": [
+        -26.0,
+        24.0
+      ],
+      "insula_centroid_mm": [
+        34.11,
+        2.53,
+        -1.46
+      ],
+      "insula_normal_lateral": [
+        0.9303,
+        0.0248,
+        -0.366
+      ],
+      "mostly_medial_pct": 71.9,
+      "mostly_lateral_pct": 27.36,
+      "medial_lateral_tie_pct": 0.74,
+      "mostly_above_pct": 99.94,
+      "mostly_below_pct": 0.05,
+      "above_below_tie_pct": 0.01
+    },
+    "LeftInferiorFrontooccipital": {
+      "n_streamlines": 3358,
+      "n_in_insula_y_range": 3358,
+      "pct_in_insula_y_range": 100.0,
+      "insula_y_range_mm": [
+        -30.0,
+        25.0
+      ],
+      "insula_centroid_mm": [
+        -35.4,
+        0.38,
+        -0.34
+      ],
+      "insula_normal_lateral": [
+        -0.995,
+        0.0787,
+        -0.0615
+      ],
+      "mostly_medial_pct": 84.66,
+      "mostly_lateral_pct": 14.68,
+      "medial_lateral_tie_pct": 0.66,
+      "mostly_above_pct": 0.03,
+      "mostly_below_pct": 99.97,
+      "above_below_tie_pct": 0.0
+    },
+    "RightInferiorFrontooccipital": {
+      "n_streamlines": 6936,
+      "n_in_insula_y_range": 6936,
+      "pct_in_insula_y_range": 100.0,
+      "insula_y_range_mm": [
+        -26.0,
+        24.0
+      ],
+      "insula_centroid_mm": [
+        34.11,
+        2.53,
+        -1.46
+      ],
+      "insula_normal_lateral": [
+        0.9303,
+        0.0248,
+        -0.366
+      ],
+      "mostly_medial_pct": 51.28,
+      "mostly_lateral_pct": 47.2,
+      "medial_lateral_tie_pct": 1.51,
+      "mostly_above_pct": 1.6,
+      "mostly_below_pct": 98.3,
+      "above_below_tie_pct": 0.1
+    }
+  },
+  "bundles": {
+    "RightAnteriorThalamic": {
+      "file": "sub-IXI002Guys0828_desc-RightAnteriorThalamic_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "AnteriorThalamic",
+      "n_streamlines": 2629,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.3675,
+        0.917,
+        0.1549
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 2629,
+          "position_mm": {
+            "abs_x": {
+              "median": 7.75,
+              "iqr": 5.94,
+              "q25": 4.57,
+              "q75": 10.52
+            },
+            "y": {
+              "median": -22.61,
+              "iqr": 8.61,
+              "q25": -25.8,
+              "q75": -17.19
+            },
+            "z": {
+              "median": -0.63,
+              "iqr": 1.87,
+              "q25": -2.03,
+              "q75": -0.15
+            }
+          },
+          "labels": [
+            {
+              "label": "Brain-Stem",
+              "fs_id": 16,
+              "count": 1142,
+              "percent": 43.44
+            },
+            {
+              "label": "Right-VentralDC",
+              "fs_id": 60,
+              "count": 926,
+              "percent": 35.22
+            },
+            {
+              "label": "Right-Thalamus-Proper*",
+              "fs_id": 49,
+              "count": 554,
+              "percent": 21.07
+            }
+          ],
+          "temporal_frontal_median_y": {}
+        },
+        "anterior": {
+          "n_streamlines": 2629,
+          "position_mm": {
+            "abs_x": {
+              "median": 36.28,
+              "iqr": 23.03,
+              "q25": 21.69,
+              "q75": 44.72
+            },
+            "y": {
+              "median": 37.22,
+              "iqr": 16.38,
+              "q25": 29.94,
+              "q75": 46.31
+            },
+            "z": {
+              "median": 5.47,
+              "iqr": 24.8,
+              "q25": -2.33,
+              "q75": 22.47
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-rostralmiddlefrontal",
+              "fs_id": 2027,
+              "count": 1185,
+              "percent": 45.07,
+              "median_y_mm": 42.62
+            },
+            {
+              "label": "rh-parstriangularis",
+              "fs_id": 2020,
+              "count": 636,
+              "percent": 24.19,
+              "median_y_mm": 28.83
+            },
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 344,
+              "percent": 13.08,
+              "median_y_mm": 48.0
+            },
+            {
+              "label": "rh-parsorbitalis",
+              "fs_id": 2019,
+              "count": 322,
+              "percent": 12.25,
+              "median_y_mm": 35.77
+            },
+            {
+              "label": "rh-lateralorbitofrontal",
+              "fs_id": 2012,
+              "count": 58,
+              "percent": 2.21,
+              "median_y_mm": 25.88
+            },
+            {
+              "label": "rh-medialorbitofrontal",
+              "fs_id": 2014,
+              "count": 28,
+              "percent": 1.07,
+              "median_y_mm": 52.64
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 45.07,
+              "count": 1185,
+              "median_y_mm": 42.62
+            },
+            "rh-parstriangularis": {
+              "lobe": "frontal",
+              "percent": 24.19,
+              "count": 636,
+              "median_y_mm": 28.83
+            },
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 13.08,
+              "count": 344,
+              "median_y_mm": 48.0
+            },
+            "rh-parsorbitalis": {
+              "lobe": "frontal",
+              "percent": 12.25,
+              "count": 322,
+              "median_y_mm": 35.77
+            },
+            "rh-lateralorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 2.21,
+              "count": 58,
+              "median_y_mm": 25.88
+            },
+            "rh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 1.07,
+              "count": 28,
+              "median_y_mm": 52.64
+            }
+          }
+        }
+      }
+    },
+    "LeftArcuate": {
+      "file": "sub-IXI002Guys0828_desc-LeftArcuate_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "Arcuate",
+      "n_streamlines": 25790,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.0954,
+        0.7993,
+        0.5933
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 25790,
+          "position_mm": {
+            "abs_x": {
+              "median": 56.03,
+              "iqr": 8.22,
+              "q25": 51.91,
+              "q75": 60.12
+            },
+            "y": {
+              "median": -36.16,
+              "iqr": 18.97,
+              "q25": -44.09,
+              "q75": -25.12
+            },
+            "z": {
+              "median": -8.59,
+              "iqr": 12.18,
+              "q25": -14.11,
+              "q75": -1.93
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-middletemporal",
+              "fs_id": 1015,
+              "count": 12361,
+              "percent": 47.93,
+              "median_y_mm": -35.41
+            },
+            {
+              "label": "lh-inferiortemporal",
+              "fs_id": 1009,
+              "count": 5755,
+              "percent": 22.31,
+              "median_y_mm": -37.75
+            },
+            {
+              "label": "lh-bankssts",
+              "fs_id": 1001,
+              "count": 4658,
+              "percent": 18.06,
+              "median_y_mm": -39.66
+            },
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 2595,
+              "percent": 10.06,
+              "median_y_mm": -21.83
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 47.93,
+              "count": 12361,
+              "median_y_mm": -35.41
+            },
+            "lh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 22.31,
+              "count": 5755,
+              "median_y_mm": -37.75
+            },
+            "lh-bankssts": {
+              "lobe": "temporal",
+              "percent": 18.06,
+              "count": 4658,
+              "median_y_mm": -39.66
+            },
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 10.06,
+              "count": 2595,
+              "median_y_mm": -21.83
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 25790,
+          "position_mm": {
+            "abs_x": {
+              "median": 53.69,
+              "iqr": 9.0,
+              "q25": 48.38,
+              "q75": 57.38
+            },
+            "y": {
+              "median": 1.91,
+              "iqr": 11.7,
+              "q25": -5.21,
+              "q75": 6.48
+            },
+            "z": {
+              "median": 15.49,
+              "iqr": 16.84,
+              "q25": 8.93,
+              "q75": 25.77
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-precentral",
+              "fs_id": 1024,
+              "count": 17773,
+              "percent": 68.91,
+              "median_y_mm": 2.4
+            },
+            {
+              "label": "lh-postcentral",
+              "fs_id": 1022,
+              "count": 3779,
+              "percent": 14.65
+            },
+            {
+              "label": "lh-parsopercularis",
+              "fs_id": 1018,
+              "count": 2940,
+              "percent": 11.4,
+              "median_y_mm": 9.23
+            },
+            {
+              "label": "lh-caudalmiddlefrontal",
+              "fs_id": 1003,
+              "count": 484,
+              "percent": 1.88,
+              "median_y_mm": 4.47
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-precentral": {
+              "lobe": "frontal",
+              "percent": 68.91,
+              "count": 17773,
+              "median_y_mm": 2.4
+            },
+            "lh-parsopercularis": {
+              "lobe": "frontal",
+              "percent": 11.4,
+              "count": 2940,
+              "median_y_mm": 9.23
+            },
+            "lh-caudalmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 1.88,
+              "count": 484,
+              "median_y_mm": 4.47
+            }
+          }
+        }
+      }
+    },
+    "RightArcuate": {
+      "file": "sub-IXI002Guys0828_desc-RightArcuate_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "Arcuate",
+      "n_streamlines": 16213,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.1012,
+        0.8056,
+        0.5838
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 16213,
+          "position_mm": {
+            "abs_x": {
+              "median": 54.0,
+              "iqr": 6.94,
+              "q25": 50.78,
+              "q75": 57.72
+            },
+            "y": {
+              "median": -43.69,
+              "iqr": 16.97,
+              "q25": -50.91,
+              "q75": -33.94
+            },
+            "z": {
+              "median": -7.27,
+              "iqr": 11.09,
+              "q25": -12.83,
+              "q75": -1.74
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-middletemporal",
+              "fs_id": 2015,
+              "count": 7648,
+              "percent": 47.17,
+              "median_y_mm": -43.22
+            },
+            {
+              "label": "rh-inferiortemporal",
+              "fs_id": 2009,
+              "count": 5436,
+              "percent": 33.53,
+              "median_y_mm": -42.47
+            },
+            {
+              "label": "rh-bankssts",
+              "fs_id": 2001,
+              "count": 1818,
+              "percent": 11.21,
+              "median_y_mm": -43.19
+            },
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 896,
+              "percent": 5.53
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 47.17,
+              "count": 7648,
+              "median_y_mm": -43.22
+            },
+            "rh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 33.53,
+              "count": 5436,
+              "median_y_mm": -42.47
+            },
+            "rh-bankssts": {
+              "lobe": "temporal",
+              "percent": 11.21,
+              "count": 1818,
+              "median_y_mm": -43.19
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 16213,
+          "position_mm": {
+            "abs_x": {
+              "median": 51.28,
+              "iqr": 13.72,
+              "q25": 43.31,
+              "q75": 57.03
+            },
+            "y": {
+              "median": -2.7,
+              "iqr": 15.81,
+              "q25": -11.04,
+              "q75": 4.77
+            },
+            "z": {
+              "median": 15.55,
+              "iqr": 18.04,
+              "q25": 9.99,
+              "q75": 28.03
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-precentral",
+              "fs_id": 2024,
+              "count": 7035,
+              "percent": 43.39,
+              "median_y_mm": 1.55
+            },
+            {
+              "label": "rh-postcentral",
+              "fs_id": 2022,
+              "count": 4245,
+              "percent": 26.18
+            },
+            {
+              "label": "rh-supramarginal",
+              "fs_id": 2031,
+              "count": 1456,
+              "percent": 8.98
+            },
+            {
+              "label": "rh-insula",
+              "fs_id": 2035,
+              "count": 1369,
+              "percent": 8.44
+            },
+            {
+              "label": "rh-parsopercularis",
+              "fs_id": 2018,
+              "count": 1302,
+              "percent": 8.03,
+              "median_y_mm": 9.03
+            },
+            {
+              "label": "rh-caudalmiddlefrontal",
+              "fs_id": 2003,
+              "count": 293,
+              "percent": 1.81,
+              "median_y_mm": 5.46
+            },
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 220,
+              "percent": 1.36,
+              "median_y_mm": 1.62
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-precentral": {
+              "lobe": "frontal",
+              "percent": 43.39,
+              "count": 7035,
+              "median_y_mm": 1.55
+            },
+            "rh-parsopercularis": {
+              "lobe": "frontal",
+              "percent": 8.03,
+              "count": 1302,
+              "median_y_mm": 9.03
+            },
+            "rh-caudalmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 1.81,
+              "count": 293,
+              "median_y_mm": 5.46
+            },
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 1.36,
+              "count": 220,
+              "median_y_mm": 1.62
+            }
+          }
+        }
+      }
+    },
+    "LeftCingulumCingulate": {
+      "file": "sub-IXI002Guys0828_desc-LeftCingulumCingulate_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "CingulumCingulate",
+      "n_streamlines": 15969,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.0217,
+        0.9954,
+        -0.0934
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 15969,
+          "position_mm": {
+            "abs_x": {
+              "median": 6.44,
+              "iqr": 4.42,
+              "q25": 4.64,
+              "q75": 9.06
+            },
+            "y": {
+              "median": -47.75,
+              "iqr": 10.78,
+              "q25": -52.72,
+              "q75": -41.94
+            },
+            "z": {
+              "median": 26.89,
+              "iqr": 16.31,
+              "q25": 22.75,
+              "q75": 39.06
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-isthmuscingulate",
+              "fs_id": 1010,
+              "count": 7593,
+              "percent": 47.55
+            },
+            {
+              "label": "lh-precuneus",
+              "fs_id": 1025,
+              "count": 6429,
+              "percent": 40.26
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 1130,
+              "percent": 7.08
+            },
+            {
+              "label": "lh-posteriorcingulate",
+              "fs_id": 1023,
+              "count": 394,
+              "percent": 2.47
+            },
+            {
+              "label": "lh-paracentral",
+              "fs_id": 1017,
+              "count": 359,
+              "percent": 2.25
+            }
+          ],
+          "temporal_frontal_median_y": {}
+        },
+        "anterior": {
+          "n_streamlines": 15969,
+          "position_mm": {
+            "abs_x": {
+              "median": 7.23,
+              "iqr": 4.71,
+              "q25": 5.35,
+              "q75": 10.06
+            },
+            "y": {
+              "median": 33.0,
+              "iqr": 13.5,
+              "q25": 28.66,
+              "q75": 42.16
+            },
+            "z": {
+              "median": 21.03,
+              "iqr": 18.3,
+              "q25": 13.66,
+              "q75": 31.95
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 9206,
+              "percent": 57.65,
+              "median_y_mm": 38.02
+            },
+            {
+              "label": "lh-caudalanteriorcingulate",
+              "fs_id": 1002,
+              "count": 2801,
+              "percent": 17.54
+            },
+            {
+              "label": "lh-rostralanteriorcingulate",
+              "fs_id": 1026,
+              "count": 2586,
+              "percent": 16.19
+            },
+            {
+              "label": "lh-rostralmiddlefrontal",
+              "fs_id": 1027,
+              "count": 936,
+              "percent": 5.86,
+              "median_y_mm": 45.39
+            },
+            {
+              "label": "lh-medialorbitofrontal",
+              "fs_id": 1014,
+              "count": 162,
+              "percent": 1.01,
+              "median_y_mm": 41.8
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 57.65,
+              "count": 9206,
+              "median_y_mm": 38.02
+            },
+            "lh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 5.86,
+              "count": 936,
+              "median_y_mm": 45.39
+            },
+            "lh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 1.01,
+              "count": 162,
+              "median_y_mm": 41.8
+            }
+          }
+        }
+      }
+    },
+    "RightCingulumCingulate": {
+      "file": "sub-IXI002Guys0828_desc-RightCingulumCingulate_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "CingulumCingulate",
+      "n_streamlines": 8021,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.007,
+        0.9994,
+        -0.0351
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 8021,
+          "position_mm": {
+            "abs_x": {
+              "median": 6.44,
+              "iqr": 5.09,
+              "q25": 4.54,
+              "q75": 9.62
+            },
+            "y": {
+              "median": -46.34,
+              "iqr": 12.59,
+              "q25": -53.47,
+              "q75": -40.88
+            },
+            "z": {
+              "median": 27.69,
+              "iqr": 14.28,
+              "q25": 23.44,
+              "q75": 37.72
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-precuneus",
+              "fs_id": 2025,
+              "count": 4267,
+              "percent": 53.2
+            },
+            {
+              "label": "rh-isthmuscingulate",
+              "fs_id": 2010,
+              "count": 3040,
+              "percent": 37.9
+            },
+            {
+              "label": "rh-posteriorcingulate",
+              "fs_id": 2023,
+              "count": 394,
+              "percent": 4.91
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 282,
+              "percent": 3.52
+            }
+          ],
+          "temporal_frontal_median_y": {}
+        },
+        "anterior": {
+          "n_streamlines": 8021,
+          "position_mm": {
+            "abs_x": {
+              "median": 5.93,
+              "iqr": 3.99,
+              "q25": 4.73,
+              "q75": 8.73
+            },
+            "y": {
+              "median": 32.56,
+              "iqr": 12.28,
+              "q25": 26.59,
+              "q75": 38.88
+            },
+            "z": {
+              "median": 27.05,
+              "iqr": 22.08,
+              "q25": 17.36,
+              "q75": 39.44
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 4353,
+              "percent": 54.27,
+              "median_y_mm": 33.62
+            },
+            {
+              "label": "rh-caudalanteriorcingulate",
+              "fs_id": 2002,
+              "count": 2231,
+              "percent": 27.81
+            },
+            {
+              "label": "rh-rostralanteriorcingulate",
+              "fs_id": 2026,
+              "count": 789,
+              "percent": 9.84
+            },
+            {
+              "label": "rh-rostralmiddlefrontal",
+              "fs_id": 2027,
+              "count": 414,
+              "percent": 5.16,
+              "median_y_mm": 43.94
+            },
+            {
+              "label": "(no grey matter within 4 mm)",
+              "fs_id": -1,
+              "count": 100,
+              "percent": 1.25
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 54.27,
+              "count": 4353,
+              "median_y_mm": 33.62
+            },
+            "rh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 5.16,
+              "count": 414,
+              "median_y_mm": 43.94
+            }
+          }
+        }
+      }
+    },
+    "LeftInferiorFrontooccipital": {
+      "file": "sub-IXI002Guys0828_desc-LeftInferiorFrontooccipital_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "InferiorFrontooccipital",
+      "n_streamlines": 3358,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.058,
+        0.9953,
+        -0.0773
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 3358,
+          "position_mm": {
+            "abs_x": {
+              "median": 24.48,
+              "iqr": 20.41,
+              "q25": 13.9,
+              "q75": 34.31
+            },
+            "y": {
+              "median": -80.31,
+              "iqr": 13.94,
+              "q25": -86.75,
+              "q75": -72.81
+            },
+            "z": {
+              "median": 2.89,
+              "iqr": 15.94,
+              "q25": -3.7,
+              "q75": 12.24
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-lateraloccipital",
+              "fs_id": 1011,
+              "count": 1381,
+              "percent": 41.13
+            },
+            {
+              "label": "lh-lingual",
+              "fs_id": 1013,
+              "count": 659,
+              "percent": 19.62
+            },
+            {
+              "label": "lh-inferiorparietal",
+              "fs_id": 1008,
+              "count": 455,
+              "percent": 13.55
+            },
+            {
+              "label": "lh-pericalcarine",
+              "fs_id": 1021,
+              "count": 225,
+              "percent": 6.7
+            },
+            {
+              "label": "lh-fusiform",
+              "fs_id": 1007,
+              "count": 215,
+              "percent": 6.4,
+              "median_y_mm": -67.38
+            },
+            {
+              "label": "lh-inferiortemporal",
+              "fs_id": 1009,
+              "count": 167,
+              "percent": 4.97,
+              "median_y_mm": -64.88
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 145,
+              "percent": 4.32
+            },
+            {
+              "label": "lh-cuneus",
+              "fs_id": 1005,
+              "count": 66,
+              "percent": 1.97
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-fusiform": {
+              "lobe": "temporal",
+              "percent": 6.4,
+              "count": 215,
+              "median_y_mm": -67.38
+            },
+            "lh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 4.97,
+              "count": 167,
+              "median_y_mm": -64.88
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 3358,
+          "position_mm": {
+            "abs_x": {
+              "median": 34.33,
+              "iqr": 21.38,
+              "q25": 20.47,
+              "q75": 41.84
+            },
+            "y": {
+              "median": 43.42,
+              "iqr": 16.38,
+              "q25": 33.84,
+              "q75": 50.22
+            },
+            "z": {
+              "median": -6.07,
+              "iqr": 9.19,
+              "q25": -9.6,
+              "q75": -0.4
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-rostralmiddlefrontal",
+              "fs_id": 1027,
+              "count": 1208,
+              "percent": 35.97,
+              "median_y_mm": 49.97
+            },
+            {
+              "label": "lh-parsorbitalis",
+              "fs_id": 1019,
+              "count": 673,
+              "percent": 20.04,
+              "median_y_mm": 38.84
+            },
+            {
+              "label": "lh-lateralorbitofrontal",
+              "fs_id": 1012,
+              "count": 653,
+              "percent": 19.45,
+              "median_y_mm": 38.25
+            },
+            {
+              "label": "lh-parstriangularis",
+              "fs_id": 1020,
+              "count": 490,
+              "percent": 14.59,
+              "median_y_mm": 29.8
+            },
+            {
+              "label": "lh-medialorbitofrontal",
+              "fs_id": 1014,
+              "count": 136,
+              "percent": 4.05,
+              "median_y_mm": 48.81
+            },
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 107,
+              "percent": 3.19,
+              "median_y_mm": 55.75
+            },
+            {
+              "label": "lh-frontalpole",
+              "fs_id": 1032,
+              "count": 86,
+              "percent": 2.56,
+              "median_y_mm": 57.12
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 35.97,
+              "count": 1208,
+              "median_y_mm": 49.97
+            },
+            "lh-parsorbitalis": {
+              "lobe": "frontal",
+              "percent": 20.04,
+              "count": 673,
+              "median_y_mm": 38.84
+            },
+            "lh-lateralorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 19.45,
+              "count": 653,
+              "median_y_mm": 38.25
+            },
+            "lh-parstriangularis": {
+              "lobe": "frontal",
+              "percent": 14.59,
+              "count": 490,
+              "median_y_mm": 29.8
+            },
+            "lh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 4.05,
+              "count": 136,
+              "median_y_mm": 48.81
+            },
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 3.19,
+              "count": 107,
+              "median_y_mm": 55.75
+            },
+            "lh-frontalpole": {
+              "lobe": "frontal",
+              "percent": 2.56,
+              "count": 86,
+              "median_y_mm": 57.12
+            }
+          }
+        }
+      }
+    },
+    "RightInferiorFrontooccipital": {
+      "file": "sub-IXI002Guys0828_desc-RightInferiorFrontooccipital_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "InferiorFrontooccipital",
+      "n_streamlines": 6936,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.072,
+        0.9951,
+        -0.0681
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 6936,
+          "position_mm": {
+            "abs_x": {
+              "median": 25.17,
+              "iqr": 16.89,
+              "q25": 17.23,
+              "q75": 34.12
+            },
+            "y": {
+              "median": -78.94,
+              "iqr": 14.5,
+              "q25": -86.38,
+              "q75": -71.88
+            },
+            "z": {
+              "median": 4.87,
+              "iqr": 18.96,
+              "q25": -2.4,
+              "q75": 16.57
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-lateraloccipital",
+              "fs_id": 2011,
+              "count": 3378,
+              "percent": 48.7
+            },
+            {
+              "label": "rh-lingual",
+              "fs_id": 2013,
+              "count": 936,
+              "percent": 13.49
+            },
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 716,
+              "percent": 10.32
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 607,
+              "percent": 8.75
+            },
+            {
+              "label": "rh-fusiform",
+              "fs_id": 2007,
+              "count": 542,
+              "percent": 7.81,
+              "median_y_mm": -67.59
+            },
+            {
+              "label": "rh-pericalcarine",
+              "fs_id": 2021,
+              "count": 508,
+              "percent": 7.32
+            },
+            {
+              "label": "rh-cuneus",
+              "fs_id": 2005,
+              "count": 199,
+              "percent": 2.87
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-fusiform": {
+              "lobe": "temporal",
+              "percent": 7.81,
+              "count": 542,
+              "median_y_mm": -67.59
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 6936,
+          "position_mm": {
+            "abs_x": {
+              "median": 39.28,
+              "iqr": 20.67,
+              "q25": 24.48,
+              "q75": 45.16
+            },
+            "y": {
+              "median": 35.62,
+              "iqr": 15.84,
+              "q25": 29.5,
+              "q75": 45.34
+            },
+            "z": {
+              "median": -2.9,
+              "iqr": 13.51,
+              "q25": -9.18,
+              "q75": 4.33
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-rostralmiddlefrontal",
+              "fs_id": 2027,
+              "count": 2118,
+              "percent": 30.54,
+              "median_y_mm": 46.62
+            },
+            {
+              "label": "rh-parstriangularis",
+              "fs_id": 2020,
+              "count": 1919,
+              "percent": 27.67,
+              "median_y_mm": 29.52
+            },
+            {
+              "label": "rh-parsorbitalis",
+              "fs_id": 2019,
+              "count": 1503,
+              "percent": 21.67,
+              "median_y_mm": 34.88
+            },
+            {
+              "label": "rh-lateralorbitofrontal",
+              "fs_id": 2012,
+              "count": 792,
+              "percent": 11.42,
+              "median_y_mm": 29.67
+            },
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 304,
+              "percent": 4.38,
+              "median_y_mm": 50.34
+            },
+            {
+              "label": "rh-medialorbitofrontal",
+              "fs_id": 2014,
+              "count": 162,
+              "percent": 2.34,
+              "median_y_mm": 47.58
+            },
+            {
+              "label": "rh-frontalpole",
+              "fs_id": 2032,
+              "count": 102,
+              "percent": 1.47,
+              "median_y_mm": 55.92
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 30.54,
+              "count": 2118,
+              "median_y_mm": 46.62
+            },
+            "rh-parstriangularis": {
+              "lobe": "frontal",
+              "percent": 27.67,
+              "count": 1919,
+              "median_y_mm": 29.52
+            },
+            "rh-parsorbitalis": {
+              "lobe": "frontal",
+              "percent": 21.67,
+              "count": 1503,
+              "median_y_mm": 34.88
+            },
+            "rh-lateralorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 11.42,
+              "count": 792,
+              "median_y_mm": 29.67
+            },
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 4.38,
+              "count": 304,
+              "median_y_mm": 50.34
+            },
+            "rh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 2.34,
+              "count": 162,
+              "median_y_mm": 47.58
+            },
+            "rh-frontalpole": {
+              "lobe": "frontal",
+              "percent": 1.47,
+              "count": 102,
+              "median_y_mm": 55.92
+            }
+          }
+        }
+      }
+    },
+    "LeftInferiorLongitudinal": {
+      "file": "sub-IXI002Guys0828_desc-LeftInferiorLongitudinal_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "InferiorLongitudinal",
+      "n_streamlines": 24967,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.2282,
+        0.9278,
+        -0.2953
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 24967,
+          "position_mm": {
+            "abs_x": {
+              "median": 25.56,
+              "iqr": 19.88,
+              "q25": 14.71,
+              "q75": 34.59
+            },
+            "y": {
+              "median": -79.12,
+              "iqr": 15.81,
+              "q25": -86.31,
+              "q75": -70.5
+            },
+            "z": {
+              "median": 3.89,
+              "iqr": 20.43,
+              "q25": -3.26,
+              "q75": 17.17
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-lateraloccipital",
+              "fs_id": 1011,
+              "count": 8994,
+              "percent": 36.02
+            },
+            {
+              "label": "lh-lingual",
+              "fs_id": 1013,
+              "count": 4301,
+              "percent": 17.23
+            },
+            {
+              "label": "lh-inferiorparietal",
+              "fs_id": 1008,
+              "count": 4030,
+              "percent": 16.14
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 1664,
+              "percent": 6.66
+            },
+            {
+              "label": "lh-fusiform",
+              "fs_id": 1007,
+              "count": 1590,
+              "percent": 6.37,
+              "median_y_mm": -65.06
+            },
+            {
+              "label": "lh-inferiortemporal",
+              "fs_id": 1009,
+              "count": 1342,
+              "percent": 5.38,
+              "median_y_mm": -63.59
+            },
+            {
+              "label": "lh-pericalcarine",
+              "fs_id": 1021,
+              "count": 1339,
+              "percent": 5.36
+            },
+            {
+              "label": "lh-cuneus",
+              "fs_id": 1005,
+              "count": 637,
+              "percent": 2.55
+            },
+            {
+              "label": "(no grey matter within 4 mm)",
+              "fs_id": -1,
+              "count": 565,
+              "percent": 2.26
+            },
+            {
+              "label": "lh-precuneus",
+              "fs_id": 1025,
+              "count": 317,
+              "percent": 1.27
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-fusiform": {
+              "lobe": "temporal",
+              "percent": 6.37,
+              "count": 1590,
+              "median_y_mm": -65.06
+            },
+            "lh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 5.38,
+              "count": 1342,
+              "median_y_mm": -63.59
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 24967,
+          "position_mm": {
+            "abs_x": {
+              "median": 46.59,
+              "iqr": 5.91,
+              "q25": 43.06,
+              "q75": 48.97
+            },
+            "y": {
+              "median": 9.7,
+              "iqr": 4.92,
+              "q25": 7.08,
+              "q75": 12.0
+            },
+            "z": {
+              "median": -20.64,
+              "iqr": 13.22,
+              "q25": -27.39,
+              "q75": -14.17
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 16350,
+              "percent": 65.49,
+              "median_y_mm": 10.16
+            },
+            {
+              "label": "lh-middletemporal",
+              "fs_id": 1015,
+              "count": 7346,
+              "percent": 29.42,
+              "median_y_mm": 9.2
+            },
+            {
+              "label": "lh-temporalpole",
+              "fs_id": 1033,
+              "count": 996,
+              "percent": 3.99,
+              "median_y_mm": 11.24
+            },
+            {
+              "label": "lh-inferiortemporal",
+              "fs_id": 1009,
+              "count": 270,
+              "percent": 1.08,
+              "median_y_mm": 5.03
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 65.49,
+              "count": 16350,
+              "median_y_mm": 10.16
+            },
+            "lh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 29.42,
+              "count": 7346,
+              "median_y_mm": 9.2
+            },
+            "lh-temporalpole": {
+              "lobe": "temporal",
+              "percent": 3.99,
+              "count": 996,
+              "median_y_mm": 11.24
+            },
+            "lh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 1.08,
+              "count": 270,
+              "median_y_mm": 5.03
+            }
+          }
+        }
+      }
+    },
+    "RightInferiorLongitudinal": {
+      "file": "sub-IXI002Guys0828_desc-RightInferiorLongitudinal_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "InferiorLongitudinal",
+      "n_streamlines": 22103,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.2051,
+        0.9219,
+        -0.3288
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 22103,
+          "position_mm": {
+            "abs_x": {
+              "median": 24.72,
+              "iqr": 17.2,
+              "q25": 16.7,
+              "q75": 33.91
+            },
+            "y": {
+              "median": -78.0,
+              "iqr": 15.56,
+              "q25": -85.62,
+              "q75": -70.06
+            },
+            "z": {
+              "median": 5.79,
+              "iqr": 20.86,
+              "q25": -2.24,
+              "q75": 18.62
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-lateraloccipital",
+              "fs_id": 2011,
+              "count": 9447,
+              "percent": 42.74
+            },
+            {
+              "label": "rh-lingual",
+              "fs_id": 2013,
+              "count": 3358,
+              "percent": 15.19
+            },
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 2536,
+              "percent": 11.47
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 2490,
+              "percent": 11.27
+            },
+            {
+              "label": "rh-fusiform",
+              "fs_id": 2007,
+              "count": 1620,
+              "percent": 7.33,
+              "median_y_mm": -66.66
+            },
+            {
+              "label": "rh-pericalcarine",
+              "fs_id": 2021,
+              "count": 1511,
+              "percent": 6.84
+            },
+            {
+              "label": "rh-cuneus",
+              "fs_id": 2005,
+              "count": 718,
+              "percent": 3.25
+            },
+            {
+              "label": "rh-precuneus",
+              "fs_id": 2025,
+              "count": 264,
+              "percent": 1.19
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-fusiform": {
+              "lobe": "temporal",
+              "percent": 7.33,
+              "count": 1620,
+              "median_y_mm": -66.66
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 22103,
+          "position_mm": {
+            "abs_x": {
+              "median": 44.09,
+              "iqr": 10.5,
+              "q25": 38.84,
+              "q75": 49.34
+            },
+            "y": {
+              "median": 6.95,
+              "iqr": 6.2,
+              "q25": 4.6,
+              "q75": 10.8
+            },
+            "z": {
+              "median": -21.77,
+              "iqr": 10.36,
+              "q25": -26.69,
+              "q75": -16.33
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-superiortemporal",
+              "fs_id": 2030,
+              "count": 12627,
+              "percent": 57.13,
+              "median_y_mm": 8.38
+            },
+            {
+              "label": "rh-middletemporal",
+              "fs_id": 2015,
+              "count": 7435,
+              "percent": 33.64,
+              "median_y_mm": 5.2
+            },
+            {
+              "label": "rh-temporalpole",
+              "fs_id": 2033,
+              "count": 1573,
+              "percent": 7.12,
+              "median_y_mm": 12.89
+            },
+            {
+              "label": "rh-inferiortemporal",
+              "fs_id": 2009,
+              "count": 337,
+              "percent": 1.52,
+              "median_y_mm": 4.71
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 57.13,
+              "count": 12627,
+              "median_y_mm": 8.38
+            },
+            "rh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 33.64,
+              "count": 7435,
+              "median_y_mm": 5.2
+            },
+            "rh-temporalpole": {
+              "lobe": "temporal",
+              "percent": 7.12,
+              "count": 1573,
+              "median_y_mm": 12.89
+            },
+            "rh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 1.52,
+              "count": 337,
+              "median_y_mm": 4.71
+            }
+          }
+        }
+      }
+    },
+    "LeftSuperiorLongitudinalI": {
+      "file": "sub-IXI002Guys0828_desc-LeftSuperiorLongitudinalI_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "SuperiorLongitudinalI",
+      "n_streamlines": 3177,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.4506,
+        0.7831,
+        0.4286
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 3177,
+          "position_mm": {
+            "abs_x": {
+              "median": 15.02,
+              "iqr": 32.15,
+              "q25": 6.94,
+              "q75": 39.09
+            },
+            "y": {
+              "median": -30.56,
+              "iqr": 12.91,
+              "q25": -38.28,
+              "q75": -25.38
+            },
+            "z": {
+              "median": 48.88,
+              "iqr": 25.38,
+              "q25": 33.03,
+              "q75": 58.41
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-paracentral",
+              "fs_id": 1017,
+              "count": 791,
+              "percent": 24.9
+            },
+            {
+              "label": "lh-precentral",
+              "fs_id": 1024,
+              "count": 772,
+              "percent": 24.3,
+              "median_y_mm": -25.46
+            },
+            {
+              "label": "lh-supramarginal",
+              "fs_id": 1031,
+              "count": 528,
+              "percent": 16.62
+            },
+            {
+              "label": "lh-postcentral",
+              "fs_id": 1022,
+              "count": 437,
+              "percent": 13.76
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 137,
+              "percent": 4.31
+            },
+            {
+              "label": "Left-Thalamus-Proper*",
+              "fs_id": 10,
+              "count": 73,
+              "percent": 2.3
+            },
+            {
+              "label": "lh-precuneus",
+              "fs_id": 1025,
+              "count": 70,
+              "percent": 2.2
+            },
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 63,
+              "percent": 1.98,
+              "median_y_mm": -37.59
+            },
+            {
+              "label": "lh-inferiorparietal",
+              "fs_id": 1008,
+              "count": 57,
+              "percent": 1.79
+            },
+            {
+              "label": "Left-Putamen",
+              "fs_id": 12,
+              "count": 52,
+              "percent": 1.64
+            },
+            {
+              "label": "lh-bankssts",
+              "fs_id": 1001,
+              "count": 50,
+              "percent": 1.57,
+              "median_y_mm": -41.25
+            },
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 44,
+              "percent": 1.38,
+              "median_y_mm": -17.6
+            },
+            {
+              "label": "Left-Caudate",
+              "fs_id": 11,
+              "count": 32,
+              "percent": 1.01
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-precentral": {
+              "lobe": "frontal",
+              "percent": 24.3,
+              "count": 772,
+              "median_y_mm": -25.46
+            },
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 1.98,
+              "count": 63,
+              "median_y_mm": -37.59
+            },
+            "lh-bankssts": {
+              "lobe": "temporal",
+              "percent": 1.57,
+              "count": 50,
+              "median_y_mm": -41.25
+            },
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 1.38,
+              "count": 44,
+              "median_y_mm": -17.6
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 3177,
+          "position_mm": {
+            "abs_x": {
+              "median": 10.56,
+              "iqr": 9.03,
+              "q25": 5.74,
+              "q75": 14.77
+            },
+            "y": {
+              "median": 0.31,
+              "iqr": 5.07,
+              "q25": -2.07,
+              "q75": 3.01
+            },
+            "z": {
+              "median": 57.53,
+              "iqr": 15.16,
+              "q25": 45.41,
+              "q75": 60.56
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 3073,
+              "percent": 96.73,
+              "median_y_mm": 0.16
+            },
+            {
+              "label": "lh-caudalanteriorcingulate",
+              "fs_id": 1002,
+              "count": 99,
+              "percent": 3.12
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 96.73,
+              "count": 3073,
+              "median_y_mm": 0.16
+            }
+          }
+        }
+      }
+    },
+    "RightSuperiorLongitudinalI": {
+      "file": "sub-IXI002Guys0828_desc-RightSuperiorLongitudinalI_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "SuperiorLongitudinalI",
+      "n_streamlines": 1691,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.4377,
+        0.828,
+        0.3506
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 1691,
+          "position_mm": {
+            "abs_x": {
+              "median": 18.06,
+              "iqr": 33.12,
+              "q25": 8.83,
+              "q75": 41.95
+            },
+            "y": {
+              "median": -32.88,
+              "iqr": 13.56,
+              "q25": -40.72,
+              "q75": -27.16
+            },
+            "z": {
+              "median": 44.25,
+              "iqr": 18.94,
+              "q25": 35.84,
+              "q75": 54.78
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-paracentral",
+              "fs_id": 2017,
+              "count": 465,
+              "percent": 27.5
+            },
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 238,
+              "percent": 14.07
+            },
+            {
+              "label": "rh-supramarginal",
+              "fs_id": 2031,
+              "count": 201,
+              "percent": 11.89
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 200,
+              "percent": 11.83
+            },
+            {
+              "label": "rh-precentral",
+              "fs_id": 2024,
+              "count": 190,
+              "percent": 11.24,
+              "median_y_mm": -23.5
+            },
+            {
+              "label": "rh-postcentral",
+              "fs_id": 2022,
+              "count": 188,
+              "percent": 11.12
+            },
+            {
+              "label": "rh-precuneus",
+              "fs_id": 2025,
+              "count": 98,
+              "percent": 5.8
+            },
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 27,
+              "percent": 1.6,
+              "median_y_mm": -10.71
+            },
+            {
+              "label": "rh-posteriorcingulate",
+              "fs_id": 2023,
+              "count": 19,
+              "percent": 1.12
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-precentral": {
+              "lobe": "frontal",
+              "percent": 11.24,
+              "count": 190,
+              "median_y_mm": -23.5
+            },
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 1.6,
+              "count": 27,
+              "median_y_mm": -10.71
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 1691,
+          "position_mm": {
+            "abs_x": {
+              "median": 8.6,
+              "iqr": 6.51,
+              "q25": 5.88,
+              "q75": 12.39
+            },
+            "y": {
+              "median": 1.78,
+              "iqr": 5.59,
+              "q25": -0.56,
+              "q75": 5.03
+            },
+            "z": {
+              "median": 57.94,
+              "iqr": 6.16,
+              "q25": 54.28,
+              "q75": 60.44
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 1689,
+              "percent": 99.88,
+              "median_y_mm": 1.77
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 99.88,
+              "count": 1689,
+              "median_y_mm": 1.77
+            }
+          }
+        }
+      }
+    },
+    "LeftSuperiorLongitudinalII": {
+      "file": "sub-IXI002Guys0828_desc-LeftSuperiorLongitudinalII_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "SuperiorLongitudinalII",
+      "n_streamlines": 6961,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.0663,
+        0.9882,
+        0.1383
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 6961,
+          "position_mm": {
+            "abs_x": {
+              "median": 29.34,
+              "iqr": 29.15,
+              "q25": 15.98,
+              "q75": 45.12
+            },
+            "y": {
+              "median": -30.5,
+              "iqr": 14.23,
+              "q25": -39.25,
+              "q75": -25.02
+            },
+            "z": {
+              "median": 48.78,
+              "iqr": 27.34,
+              "q25": 31.16,
+              "q75": 58.5
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-precentral",
+              "fs_id": 1024,
+              "count": 1883,
+              "percent": 27.05,
+              "median_y_mm": -24.92
+            },
+            {
+              "label": "lh-postcentral",
+              "fs_id": 1022,
+              "count": 1716,
+              "percent": 24.65
+            },
+            {
+              "label": "lh-supramarginal",
+              "fs_id": 1031,
+              "count": 1440,
+              "percent": 20.69
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 465,
+              "percent": 6.68
+            },
+            {
+              "label": "lh-paracentral",
+              "fs_id": 1017,
+              "count": 323,
+              "percent": 4.64
+            },
+            {
+              "label": "lh-inferiorparietal",
+              "fs_id": 1008,
+              "count": 281,
+              "percent": 4.04
+            },
+            {
+              "label": "Left-Thalamus-Proper*",
+              "fs_id": 10,
+              "count": 196,
+              "percent": 2.82
+            },
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 170,
+              "percent": 2.44,
+              "median_y_mm": -39.12
+            },
+            {
+              "label": "Left-Putamen",
+              "fs_id": 12,
+              "count": 146,
+              "percent": 2.1
+            },
+            {
+              "label": "lh-bankssts",
+              "fs_id": 1001,
+              "count": 108,
+              "percent": 1.55,
+              "median_y_mm": -41.7
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-precentral": {
+              "lobe": "frontal",
+              "percent": 27.05,
+              "count": 1883,
+              "median_y_mm": -24.92
+            },
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 2.44,
+              "count": 170,
+              "median_y_mm": -39.12
+            },
+            "lh-bankssts": {
+              "lobe": "temporal",
+              "percent": 1.55,
+              "count": 108,
+              "median_y_mm": -41.7
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 6961,
+          "position_mm": {
+            "abs_x": {
+              "median": 34.06,
+              "iqr": 11.94,
+              "q25": 29.75,
+              "q75": 41.69
+            },
+            "y": {
+              "median": 1.55,
+              "iqr": 6.72,
+              "q25": -1.25,
+              "q75": 5.47
+            },
+            "z": {
+              "median": 48.75,
+              "iqr": 16.0,
+              "q25": 38.25,
+              "q75": 54.25
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-caudalmiddlefrontal",
+              "fs_id": 1003,
+              "count": 4604,
+              "percent": 66.14,
+              "median_y_mm": 1.92
+            },
+            {
+              "label": "lh-precentral",
+              "fs_id": 1024,
+              "count": 1540,
+              "percent": 22.12,
+              "median_y_mm": 1.08
+            },
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 656,
+              "percent": 9.42,
+              "median_y_mm": 1.45
+            },
+            {
+              "label": "lh-rostralmiddlefrontal",
+              "fs_id": 1027,
+              "count": 123,
+              "percent": 1.77,
+              "median_y_mm": 13.04
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-caudalmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 66.14,
+              "count": 4604,
+              "median_y_mm": 1.92
+            },
+            "lh-precentral": {
+              "lobe": "frontal",
+              "percent": 22.12,
+              "count": 1540,
+              "median_y_mm": 1.08
+            },
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 9.42,
+              "count": 656,
+              "median_y_mm": 1.45
+            },
+            "lh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 1.77,
+              "count": 123,
+              "median_y_mm": 13.04
+            }
+          }
+        }
+      }
+    },
+    "RightSuperiorLongitudinalII": {
+      "file": "sub-IXI002Guys0828_desc-RightSuperiorLongitudinalII_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "SuperiorLongitudinalII",
+      "n_streamlines": 7577,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.0487,
+        0.9978,
+        0.0439
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 7577,
+          "position_mm": {
+            "abs_x": {
+              "median": 36.69,
+              "iqr": 13.33,
+              "q25": 30.55,
+              "q75": 43.88
+            },
+            "y": {
+              "median": -33.12,
+              "iqr": 15.11,
+              "q25": -43.53,
+              "q75": -28.42
+            },
+            "z": {
+              "median": 46.47,
+              "iqr": 14.78,
+              "q25": 38.66,
+              "q75": 53.44
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-postcentral",
+              "fs_id": 2022,
+              "count": 2800,
+              "percent": 36.95
+            },
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 1754,
+              "percent": 23.15
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 1397,
+              "percent": 18.44
+            },
+            {
+              "label": "rh-precentral",
+              "fs_id": 2024,
+              "count": 966,
+              "percent": 12.75,
+              "median_y_mm": -22.33
+            },
+            {
+              "label": "rh-supramarginal",
+              "fs_id": 2031,
+              "count": 492,
+              "percent": 6.49
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-precentral": {
+              "lobe": "frontal",
+              "percent": 12.75,
+              "count": 966,
+              "median_y_mm": -22.33
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 7577,
+          "position_mm": {
+            "abs_x": {
+              "median": 42.88,
+              "iqr": 12.16,
+              "q25": 34.88,
+              "q75": 47.03
+            },
+            "y": {
+              "median": 0.11,
+              "iqr": 3.03,
+              "q25": -1.72,
+              "q75": 1.31
+            },
+            "z": {
+              "median": 44.84,
+              "iqr": 10.66,
+              "q25": 38.28,
+              "q75": 48.94
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-precentral",
+              "fs_id": 2024,
+              "count": 4486,
+              "percent": 59.21,
+              "median_y_mm": -0.05
+            },
+            {
+              "label": "rh-caudalmiddlefrontal",
+              "fs_id": 2003,
+              "count": 2509,
+              "percent": 33.11,
+              "median_y_mm": 2.79
+            },
+            {
+              "label": "rh-superiorfrontal",
+              "fs_id": 2028,
+              "count": 556,
+              "percent": 7.34,
+              "median_y_mm": -0.61
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-precentral": {
+              "lobe": "frontal",
+              "percent": 59.21,
+              "count": 4486,
+              "median_y_mm": -0.05
+            },
+            "rh-caudalmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 33.11,
+              "count": 2509,
+              "median_y_mm": 2.79
+            },
+            "rh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 7.34,
+              "count": 556,
+              "median_y_mm": -0.61
+            }
+          }
+        }
+      }
+    },
+    "LeftSuperiorLongitudinalIII": {
+      "file": "sub-IXI002Guys0828_desc-LeftSuperiorLongitudinalIII_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "SuperiorLongitudinalIII",
+      "n_streamlines": 50626,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.1196,
+        0.9485,
+        -0.2933
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 50626,
+          "position_mm": {
+            "abs_x": {
+              "median": 51.0,
+              "iqr": 11.03,
+              "q25": 45.25,
+              "q75": 56.28
+            },
+            "y": {
+              "median": -36.41,
+              "iqr": 14.55,
+              "q25": -44.19,
+              "q75": -29.64
+            },
+            "z": {
+              "median": 26.56,
+              "iqr": 20.31,
+              "q25": 14.53,
+              "q75": 34.84
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-supramarginal",
+              "fs_id": 1031,
+              "count": 33408,
+              "percent": 65.99
+            },
+            {
+              "label": "lh-postcentral",
+              "fs_id": 1022,
+              "count": 5406,
+              "percent": 10.68
+            },
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 3354,
+              "percent": 6.63,
+              "median_y_mm": -39.03
+            },
+            {
+              "label": "lh-inferiorparietal",
+              "fs_id": 1008,
+              "count": 3310,
+              "percent": 6.54
+            },
+            {
+              "label": "lh-bankssts",
+              "fs_id": 1001,
+              "count": 1933,
+              "percent": 3.82,
+              "median_y_mm": -41.19
+            },
+            {
+              "label": "lh-superiorparietal",
+              "fs_id": 1029,
+              "count": 1427,
+              "percent": 2.82
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 6.63,
+              "count": 3354,
+              "median_y_mm": -39.03
+            },
+            "lh-bankssts": {
+              "lobe": "temporal",
+              "percent": 3.82,
+              "count": 1933,
+              "median_y_mm": -41.19
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 50626,
+          "position_mm": {
+            "abs_x": {
+              "median": 55.78,
+              "iqr": 6.91,
+              "q25": 51.44,
+              "q75": 58.34
+            },
+            "y": {
+              "median": 4.93,
+              "iqr": 5.79,
+              "q25": 2.68,
+              "q75": 8.46
+            },
+            "z": {
+              "median": 11.52,
+              "iqr": 10.96,
+              "q25": 7.2,
+              "q75": 18.16
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-precentral",
+              "fs_id": 1024,
+              "count": 42783,
+              "percent": 84.51,
+              "median_y_mm": 4.54
+            },
+            {
+              "label": "lh-parsopercularis",
+              "fs_id": 1018,
+              "count": 7610,
+              "percent": 15.03,
+              "median_y_mm": 8.71
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-precentral": {
+              "lobe": "frontal",
+              "percent": 84.51,
+              "count": 42783,
+              "median_y_mm": 4.54
+            },
+            "lh-parsopercularis": {
+              "lobe": "frontal",
+              "percent": 15.03,
+              "count": 7610,
+              "median_y_mm": 8.71
+            }
+          }
+        }
+      }
+    },
+    "RightSuperiorLongitudinalIII": {
+      "file": "sub-IXI002Guys0828_desc-RightSuperiorLongitudinalIII_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "SuperiorLongitudinalIII",
+      "n_streamlines": 60952,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.1687,
+        0.9024,
+        -0.3966
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 60952,
+          "position_mm": {
+            "abs_x": {
+              "median": 46.25,
+              "iqr": 13.69,
+              "q25": 39.44,
+              "q75": 53.12
+            },
+            "y": {
+              "median": -39.19,
+              "iqr": 16.62,
+              "q25": -47.03,
+              "q75": -30.41
+            },
+            "z": {
+              "median": 35.88,
+              "iqr": 13.28,
+              "q25": 28.66,
+              "q75": 41.94
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-inferiorparietal",
+              "fs_id": 2008,
+              "count": 23983,
+              "percent": 39.35
+            },
+            {
+              "label": "rh-supramarginal",
+              "fs_id": 2031,
+              "count": 20072,
+              "percent": 32.93
+            },
+            {
+              "label": "rh-superiorparietal",
+              "fs_id": 2029,
+              "count": 9185,
+              "percent": 15.07
+            },
+            {
+              "label": "rh-postcentral",
+              "fs_id": 2022,
+              "count": 6367,
+              "percent": 10.45
+            }
+          ],
+          "temporal_frontal_median_y": {}
+        },
+        "anterior": {
+          "n_streamlines": 60952,
+          "position_mm": {
+            "abs_x": {
+              "median": 54.84,
+              "iqr": 8.0,
+              "q25": 49.88,
+              "q75": 57.88
+            },
+            "y": {
+              "median": 4.91,
+              "iqr": 5.21,
+              "q25": 1.86,
+              "q75": 7.07
+            },
+            "z": {
+              "median": 14.98,
+              "iqr": 16.0,
+              "q25": 7.96,
+              "q75": 23.95
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-precentral",
+              "fs_id": 2024,
+              "count": 48845,
+              "percent": 80.14,
+              "median_y_mm": 4.54
+            },
+            {
+              "label": "rh-parsopercularis",
+              "fs_id": 2018,
+              "count": 8644,
+              "percent": 14.18,
+              "median_y_mm": 8.11
+            },
+            {
+              "label": "rh-postcentral",
+              "fs_id": 2022,
+              "count": 2557,
+              "percent": 4.2
+            },
+            {
+              "label": "rh-insula",
+              "fs_id": 2035,
+              "count": 757,
+              "percent": 1.24
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-precentral": {
+              "lobe": "frontal",
+              "percent": 80.14,
+              "count": 48845,
+              "median_y_mm": 4.54
+            },
+            "rh-parsopercularis": {
+              "lobe": "frontal",
+              "percent": 14.18,
+              "count": 8644,
+              "median_y_mm": 8.11
+            }
+          }
+        }
+      }
+    },
+    "LeftUncinate": {
+      "file": "sub-IXI002Guys0828_desc-LeftUncinate_tractography.trx",
+      "hemisphere": "Left",
+      "base_bundle": "Uncinate",
+      "n_streamlines": 24160,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        0.1772,
+        0.8153,
+        0.5512
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 24160,
+          "position_mm": {
+            "abs_x": {
+              "median": 37.66,
+              "iqr": 9.83,
+              "q25": 31.45,
+              "q75": 41.28
+            },
+            "y": {
+              "median": 10.91,
+              "iqr": 5.45,
+              "q25": 8.14,
+              "q75": 13.59
+            },
+            "z": {
+              "median": -26.42,
+              "iqr": 6.91,
+              "q25": -29.3,
+              "q75": -22.39
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-superiortemporal",
+              "fs_id": 1030,
+              "count": 9133,
+              "percent": 37.8,
+              "median_y_mm": 13.0
+            },
+            {
+              "label": "lh-temporalpole",
+              "fs_id": 1033,
+              "count": 8612,
+              "percent": 35.65,
+              "median_y_mm": 9.66
+            },
+            {
+              "label": "lh-middletemporal",
+              "fs_id": 1015,
+              "count": 5176,
+              "percent": 21.42,
+              "median_y_mm": 10.09
+            },
+            {
+              "label": "lh-inferiortemporal",
+              "fs_id": 1009,
+              "count": 1203,
+              "percent": 4.98,
+              "median_y_mm": 5.43
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 37.8,
+              "count": 9133,
+              "median_y_mm": 13.0
+            },
+            "lh-temporalpole": {
+              "lobe": "temporal",
+              "percent": 35.65,
+              "count": 8612,
+              "median_y_mm": 9.66
+            },
+            "lh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 21.42,
+              "count": 5176,
+              "median_y_mm": 10.09
+            },
+            "lh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 4.98,
+              "count": 1203,
+              "median_y_mm": 5.43
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 24160,
+          "position_mm": {
+            "abs_x": {
+              "median": 34.91,
+              "iqr": 18.75,
+              "q25": 22.97,
+              "q75": 41.72
+            },
+            "y": {
+              "median": 34.22,
+              "iqr": 22.16,
+              "q25": 23.47,
+              "q75": 45.63
+            },
+            "z": {
+              "median": -7.7,
+              "iqr": 6.39,
+              "q25": -10.6,
+              "q75": -4.21
+            }
+          },
+          "labels": [
+            {
+              "label": "lh-lateralorbitofrontal",
+              "fs_id": 1012,
+              "count": 7584,
+              "percent": 31.39,
+              "median_y_mm": 23.73
+            },
+            {
+              "label": "lh-parsorbitalis",
+              "fs_id": 1019,
+              "count": 5486,
+              "percent": 22.71,
+              "median_y_mm": 36.97
+            },
+            {
+              "label": "lh-rostralmiddlefrontal",
+              "fs_id": 1027,
+              "count": 4665,
+              "percent": 19.31,
+              "median_y_mm": 50.59
+            },
+            {
+              "label": "lh-parstriangularis",
+              "fs_id": 1020,
+              "count": 3889,
+              "percent": 16.1,
+              "median_y_mm": 29.89
+            },
+            {
+              "label": "lh-medialorbitofrontal",
+              "fs_id": 1014,
+              "count": 768,
+              "percent": 3.18,
+              "median_y_mm": 40.53
+            },
+            {
+              "label": "lh-insula",
+              "fs_id": 1035,
+              "count": 749,
+              "percent": 3.1
+            },
+            {
+              "label": "lh-frontalpole",
+              "fs_id": 1032,
+              "count": 336,
+              "percent": 1.39,
+              "median_y_mm": 57.06
+            },
+            {
+              "label": "Left-Putamen",
+              "fs_id": 12,
+              "count": 284,
+              "percent": 1.18
+            },
+            {
+              "label": "lh-superiorfrontal",
+              "fs_id": 1028,
+              "count": 282,
+              "percent": 1.17,
+              "median_y_mm": 55.97
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "lh-lateralorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 31.39,
+              "count": 7584,
+              "median_y_mm": 23.73
+            },
+            "lh-parsorbitalis": {
+              "lobe": "frontal",
+              "percent": 22.71,
+              "count": 5486,
+              "median_y_mm": 36.97
+            },
+            "lh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 19.31,
+              "count": 4665,
+              "median_y_mm": 50.59
+            },
+            "lh-parstriangularis": {
+              "lobe": "frontal",
+              "percent": 16.1,
+              "count": 3889,
+              "median_y_mm": 29.89
+            },
+            "lh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 3.18,
+              "count": 768,
+              "median_y_mm": 40.53
+            },
+            "lh-frontalpole": {
+              "lobe": "frontal",
+              "percent": 1.39,
+              "count": 336,
+              "median_y_mm": 57.06
+            },
+            "lh-superiorfrontal": {
+              "lobe": "frontal",
+              "percent": 1.17,
+              "count": 282,
+              "median_y_mm": 55.97
+            }
+          }
+        }
+      }
+    },
+    "RightUncinate": {
+      "file": "sub-IXI002Guys0828_desc-RightUncinate_tractography.trx",
+      "hemisphere": "Right",
+      "base_bundle": "Uncinate",
+      "n_streamlines": 30795,
+      "axis_world": "y",
+      "end_names": [
+        "posterior",
+        "anterior"
+      ],
+      "principal_vector": [
+        -0.4427,
+        0.7778,
+        0.4462
+      ],
+      "ends": {
+        "posterior": {
+          "n_streamlines": 30795,
+          "position_mm": {
+            "abs_x": {
+              "median": 36.06,
+              "iqr": 7.0,
+              "q25": 32.19,
+              "q75": 39.19
+            },
+            "y": {
+              "median": 10.51,
+              "iqr": 7.04,
+              "q25": 6.68,
+              "q75": 13.72
+            },
+            "z": {
+              "median": -24.16,
+              "iqr": 8.03,
+              "q25": -27.72,
+              "q75": -19.69
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-superiortemporal",
+              "fs_id": 2030,
+              "count": 16191,
+              "percent": 52.58,
+              "median_y_mm": 12.23
+            },
+            {
+              "label": "rh-temporalpole",
+              "fs_id": 2033,
+              "count": 7286,
+              "percent": 23.66,
+              "median_y_mm": 10.85
+            },
+            {
+              "label": "rh-middletemporal",
+              "fs_id": 2015,
+              "count": 4416,
+              "percent": 14.34,
+              "median_y_mm": 8.06
+            },
+            {
+              "label": "rh-inferiortemporal",
+              "fs_id": 2009,
+              "count": 1497,
+              "percent": 4.86,
+              "median_y_mm": 4.43
+            },
+            {
+              "label": "rh-insula",
+              "fs_id": 2035,
+              "count": 1112,
+              "percent": 3.61
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-superiortemporal": {
+              "lobe": "temporal",
+              "percent": 52.58,
+              "count": 16191,
+              "median_y_mm": 12.23
+            },
+            "rh-temporalpole": {
+              "lobe": "temporal",
+              "percent": 23.66,
+              "count": 7286,
+              "median_y_mm": 10.85
+            },
+            "rh-middletemporal": {
+              "lobe": "temporal",
+              "percent": 14.34,
+              "count": 4416,
+              "median_y_mm": 8.06
+            },
+            "rh-inferiortemporal": {
+              "lobe": "temporal",
+              "percent": 4.86,
+              "count": 1497,
+              "median_y_mm": 4.43
+            }
+          }
+        },
+        "anterior": {
+          "n_streamlines": 30795,
+          "position_mm": {
+            "abs_x": {
+              "median": 20.72,
+              "iqr": 19.4,
+              "q25": 13.6,
+              "q75": 33.0
+            },
+            "y": {
+              "median": 29.3,
+              "iqr": 20.91,
+              "q25": 20.17,
+              "q75": 41.08
+            },
+            "z": {
+              "median": -9.63,
+              "iqr": 6.01,
+              "q25": -12.36,
+              "q75": -6.35
+            }
+          },
+          "labels": [
+            {
+              "label": "rh-lateralorbitofrontal",
+              "fs_id": 2012,
+              "count": 14544,
+              "percent": 47.23,
+              "median_y_mm": 25.5
+            },
+            {
+              "label": "rh-parsorbitalis",
+              "fs_id": 2019,
+              "count": 4143,
+              "percent": 13.45,
+              "median_y_mm": 36.03
+            },
+            {
+              "label": "rh-rostralmiddlefrontal",
+              "fs_id": 2027,
+              "count": 3660,
+              "percent": 11.89,
+              "median_y_mm": 51.25
+            },
+            {
+              "label": "rh-insula",
+              "fs_id": 2035,
+              "count": 2244,
+              "percent": 7.29
+            },
+            {
+              "label": "rh-medialorbitofrontal",
+              "fs_id": 2014,
+              "count": 2031,
+              "percent": 6.6,
+              "median_y_mm": 37.31
+            },
+            {
+              "label": "rh-parstriangularis",
+              "fs_id": 2020,
+              "count": 2014,
+              "percent": 6.54,
+              "median_y_mm": 30.09
+            },
+            {
+              "label": "Right-Putamen",
+              "fs_id": 51,
+              "count": 1072,
+              "percent": 3.48
+            },
+            {
+              "label": "rh-frontalpole",
+              "fs_id": 2032,
+              "count": 686,
+              "percent": 2.23,
+              "median_y_mm": 55.59
+            }
+          ],
+          "temporal_frontal_median_y": {
+            "rh-lateralorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 47.23,
+              "count": 14544,
+              "median_y_mm": 25.5
+            },
+            "rh-parsorbitalis": {
+              "lobe": "frontal",
+              "percent": 13.45,
+              "count": 4143,
+              "median_y_mm": 36.03
+            },
+            "rh-rostralmiddlefrontal": {
+              "lobe": "frontal",
+              "percent": 11.89,
+              "count": 3660,
+              "median_y_mm": 51.25
+            },
+            "rh-medialorbitofrontal": {
+              "lobe": "frontal",
+              "percent": 6.6,
+              "count": 2031,
+              "median_y_mm": 37.31
+            },
+            "rh-parstriangularis": {
+              "lobe": "frontal",
+              "percent": 6.54,
+              "count": 2014,
+              "median_y_mm": 30.09
+            },
+            "rh-frontalpole": {
+              "lobe": "frontal",
+              "percent": 2.23,
+              "count": 686,
+              "median_y_mm": 55.59
+            }
+          }
+        }
+      }
+    }
+  }
+}

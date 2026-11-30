@@ -22,7 +22,7 @@ from scipy import ndimage
 
 log = logging.getLogger("mpat")
 
-HOLE_R = 0.75       # a gate's hole: where the plane is within this many voxels of the ROI's own projection
+HOLE_R = 0.75       # a gate's hole: where the plane is within this x the largest voxel side of the ROI's projection
 FLAT = 1.5          # an ROI is flat when its thickness (std along the normal, voxels) is at most this ...
 FLAT_RATIO = 0.5    # ... and at most this x its extent in the plane (std of the larger in-plane axis)
 SIDE = 0.9          # each end's share of voxels that must lie on its side of the plane
@@ -41,9 +41,11 @@ def _plane(roi, zooms):
 
 def _columns(roi, zooms, reach=None):
     """The ROI's footprint on its fitted plane, as columns along the normal: the voxels whose
-    projection onto the plane lies within HOLE_R voxels of an ROI voxel's projection, within
-    ``reach`` voxels of the plane (None: all of them); and the plane's signed distance (voxels).
-    3-D bool, 3-D float."""
+    projection onto the plane lies within HOLE_R x the largest voxel side of an ROI voxel's
+    projection (with anisotropic voxels, the ROI's projections lie up to the largest side apart:
+    the smallest would leave stripes between them), within ``reach`` voxels (of the smallest side)
+    of the plane (None: all of them); and the plane's signed distance (voxels of the smallest
+    side).  3-D bool, 3-D float."""
     from scipy.spatial import cKDTree
 
     z = np.asarray(zooms, np.float64)
@@ -55,10 +57,33 @@ def _columns(roi, zooms, reach=None):
     r = roi.ravel()
     UV = np.stack([X @ u, X @ v], 1) / unit
     near = np.ones(r.size, bool) if reach is None else np.abs(d) <= reach
-    dist, _ = cKDTree(UV[r]).query(UV[near], distance_upper_bound=HOLE_R)
+    dist, _ = cKDTree(UV[r]).query(UV[near], distance_upper_bound=HOLE_R * float(z.max()) / unit)
     col = np.zeros(r.size, bool)
     col[np.flatnonzero(near)[np.isfinite(dist)]] = True
     return col.reshape(shape), d.reshape(shape)
+
+def _walls(seg, cols):
+    """The walls between stretches (``seg``: each voxel's stretch, -1 outside) and their holes:
+    walls are the voxels with a 26-neighbour in another stretch; the hole of the ROI between
+    stretches r and r + 1 (its footprint ``cols[r]``) is the walls there whose own stretch is r or
+    r + 1 and whose other neighbours are all in the other of the two -- not a voxel that also
+    touches a third stretch (where the planes cross), through which a walker would pass from one
+    stretch into a stretch beyond the next, skipping an ROI.  (3-D bool, 3-D bool)."""
+    shape = seg.shape
+    P = np.pad(seg, 1, constant_values=-1)
+    others = np.zeros(shape, np.int64)          # each voxel's neighbouring stretches but its own, a bit each
+    for o in np.argwhere(np.ones((3, 3, 3))) - 1:
+        if not o.any():
+            continue
+        nb = P[tuple(slice(1 + a, 1 + a + n_) for a, n_ in zip(o, shape))]
+        diff = (seg >= 0) & (nb >= 0) & (nb != seg)
+        others[diff] |= np.left_shift(1, nb[diff])
+    walls = others != 0
+    holes = np.zeros(shape, bool)
+    for r, col in enumerate(cols):
+        holes |= walls & col & (((seg == r) & (others == 1 << (r + 1))) | ((seg == r + 1) & (others == 1 << r)))
+    return walls, holes
+
 
 def gate(roi, start, end, domain=None, zooms=(1.0, 1.0, 1.0), force=False):
     """The gate of include ROI ``roi`` (3-D bool), given the bundle's ``start`` and ``end`` (3-D
@@ -122,14 +147,14 @@ KEEP_WARN = 0.8     # warn when cutting an end ROI to its region keeps less than
 PARALLEL = np.cos(np.radians(30))   # planes within 30 degrees of parallel: no Y between them (planes_spec)
 
 
-def gate_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0), affine=None):
+def gate_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0), affine=None, end_tissue=None):
     """``spec`` with its include ROIs as gates (added to ``exclude``): planes_spec."""
     if not spec.get("include"):
         return _apart(dict(spec))
-    return planes_spec(spec, domain, zooms)
+    return planes_spec(spec, domain, zooms, end_tissue)
 
 
-def planes_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0)):
+def planes_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0), end_tissue=None):
     """``spec`` with its include ROIs as walls on their planes, ``spec["gates"]`` the walls.
 
     The include ROIs are taken in pyAFQ's order, which runs from the bundle's start to its end
@@ -156,8 +181,11 @@ def planes_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0)):
     its footprint, along its normal) and less every include voxel -- not the start / end ROIs'
     voxels: an end ROI such as a lobe holds white matter a wall must run through, and the ends,
     cut to their stretches, never touch a wall.  The start ROI is cut to what lies next to the
-    first stretch and no other, the end ROI to the last's (each made there, its grey matter, when
-    missing); warned when an end keeps less than KEEP_WARN.  Voxels in both ends: _apart."""
+    first stretch and no other, the end ROI to the last's (each made there when missing: the
+    voxels next to it outside ``domain`` that are in ``end_tissue`` -- the grey matter and the
+    brain's edge, not the ventricles' CSF, whose walls would otherwise be ends wherever walkers
+    may stop (Galerkin's stop "interp"); None: all of them); warned when an end keeps less than
+    KEEP_WARN.  Voxels in both ends: _apart."""
     name = spec["name"]
     inc = [np.asarray(m, bool) for m in spec["include"]]
     shape = inc[0].shape
@@ -260,21 +288,8 @@ def planes_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0)):
         best[idx] = win
     seg = np.full(shape, -1, np.int64)
     seg[tuple(dvox.T)] = best
-    # walls: white-matter voxels next to another stretch
-    P = np.pad(seg, 1, constant_values=-1)
-    walls = np.zeros(shape, bool)
-    pair_lo = np.full(shape, -1, np.int64)      # the other stretch, for the walls between neighbours
-    for o in np.argwhere(np.ones((3, 3, 3))) - 1:
-        if not o.any():
-            continue
-        nb = P[tuple(slice(1 + a, 1 + a + n_) for a, n_ in zip(o, shape))]
-        diff = (seg >= 0) & (nb >= 0) & (nb != seg)
-        walls |= diff
-        pair_lo[diff] = np.minimum(seg, nb)[diff]
-    holes = np.zeros(shape, bool)
-    for rank, k in enumerate(order):
-        col, _ = _columns(inc[k], z, 0.5 * float(np.abs(planes[k]["n"] * z / unit).sum()) + 2.0)
-        holes |= walls & col & (pair_lo == rank) & ((seg == rank) | (seg == rank + 1))
+    cols = [_columns(inc[k], z, 0.5 * float(np.abs(planes[k]["n"] * z / unit).sum()) + 2.0)[0] for k in order]
+    walls, holes = _walls(seg, cols)
     gates = walls & ~holes
     for m in inc:                 # not the start / end ROIs: a lobe mask holds the white matter a wall
         gates &= ~m               # runs through (its ends are cut to their stretches below, off the walls)
@@ -288,7 +303,8 @@ def planes_spec(spec, domain=None, zooms=(1.0, 1.0, 1.0)):
         if roi is None:
             log.info("%s: %s ROI made: the grey matter next to the %s stretch", name, key,
                      "first" if r == 0 else "last")
-            return region(r) & ~dom                   # not white matter: no wall voxel is lost to it
+            made = region(r) & ~dom                   # not white matter: no wall voxel is lost to it
+            return made if end_tissue is None else made & np.asarray(end_tissue, bool)
         c = roi & region(r)
         kept = (c & near).sum() / max((roi & near).sum(), 1)
         if not c.any():
@@ -333,15 +349,16 @@ def _apart(spec):
     return dict(spec, start=s, end=e)
 
 
-def apply_gates(spec, domain, zooms, stem=None, affine=None):
+def apply_gates(spec, domain, zooms, stem=None, affine=None, end_tissue=None):
     """gate_spec, writing the gates and any start / end ROI it changed as
-    ``<stem>_bundle-<name>_desc-gates/start/end_mask.nii.gz`` (``stem`` and ``affine`` given)."""
+    ``<stem>_bundle-<name>_desc-gates/start/end_mask.nii.gz`` (``stem`` and ``affine`` given).
+    ``end_tissue``: where a missing end may be made (planes_spec)."""
     import re
 
     import nibabel as nib
 
     was = {k: spec.get(k) for k in ("start", "end")}
-    spec = gate_spec(spec, domain, zooms, affine)
+    spec = gate_spec(spec, domain, zooms, affine, end_tissue)
     if stem is not None and affine is not None:
         b = f"{stem}_bundle-{re.sub(r'[^A-Za-z0-9]', '', spec['name'])}"
         save = lambda m, desc: nib.save(nib.Nifti1Image(np.asarray(m, np.uint8), affine),  # noqa: E731
