@@ -56,7 +56,7 @@ def bend(R, span=0.5, jitter=0.0, seed=1, width=WIDTH, kappa=KAPPA):
     normalised; seeded).  Returns a dict: sh, wm, absorb (1 at the caps: valid ends; 2 elsewhere:
     walkers leaving there are lost), start, end (the caps), theta (each voxel's angle on the
     arc), the arc's centre (voxel coordinates) and the white matter's seeds region (its first
-    quarter, for seeded walkers)."""
+    quarter, for seeded walkers), and the arc's angles where the white matter starts and ends (lo, hi)."""
     from phantoms import lobes_to_sh
 
     n = int(np.ceil(2 * R + width + 6))
@@ -84,14 +84,14 @@ def bend(R, span=0.5, jitter=0.0, seed=1, width=WIDTH, kappa=KAPPA):
     absorb[wm] = 0
     seeds_region = wm & (theta < lo + 0.25 * (hi - lo))
     return dict(sh=sh, wm=wm, absorb=absorb, start=start, end=end, theta=theta, center=(c, c),
-                seeds=seeds_region, R=R, span=span, jitter=jitter)
+                seeds=seeds_region, R=R, span=span, jitter=jitter, lo=lo, hi=hi)
 
 
 def config(points):
     from mpat.galerkin import GalerkinConfig
 
     return GalerkinConfig(sphere=SPHERE, angle=ANGLE, step=STEP, step_unit="mm", tol=TOL, until="walkers",
-                          prune=0.0, points=int(points), interp="")
+                          prune=0.0, points=int(points))
 
 
 def model(ph, points):
@@ -103,7 +103,7 @@ def model(ph, points):
 # ------------------------------------------------------------------ cached solves
 def _source_hash():
     h = hashlib.sha1()
-    for f in [SRC / "galerkin.py", *sorted((SRC / "_warp").glob("*.py"))]:
+    for f in [SRC / "galerkin.py", SRC / "channels.py", *sorted((SRC / "_warp").glob("*.py"))]:
         h.update(f.read_bytes())
     h.update((TESTS / "galerkin_mc.py").read_bytes())
     h.update(Path(__file__).read_bytes())
@@ -124,36 +124,28 @@ def _cached(what, params, fn):
 
 
 
-FINE = (np.arange(8) + 0.5) / 8.0                    # midpoints, 8 per side of a voxel
-
-
-def _xy_grid(C):
-    """(voxels, 10) quadratics -> (voxels, 8, 8): the walkers in each of 8 x 8 cells of the voxel's
-    x-y face (summed over z), the density clipped at zero (a quadratic can dip below zero where
-    the walkers thin out fast; the maps are clipped there too), by the midpoint rule on 8^3 points."""
-    from mpat.galerkin import basis
-
-    g = np.stack(np.meshgrid(FINE, FINE, FINE, indexing="ij"), -1).reshape(-1, 3)
-    rho = np.maximum(C @ basis(g).T, 0.0) / len(g)               # (voxels, points)
-    return rho.reshape(-1, 8, 8, 8).sum(3)
-
-
 class _FirstForward:
     """A stand-in for Galerkin's movie: the walkers per voxel (summed over z) at every step of a
     bundle's first forward solve (the walkers launched from its start), and their shape per column
-    of voxels (``_shapes``)."""
+    of voxels (``_shapes``: its voxels' quadratics, summed over the directions)."""
 
     def __init__(self, model):
-        self.frames, self.clouds, self.steps, self._on, self._done = [], [], [], False, False
-        self.m, self.x = model, None
-        pic = model._picture
+        from mpat.channels import Batch
 
-        def picture(x, importance):
+        self.frames, self.shapes, self.steps, self._on, self._done = [], [], [], False, False
+        self.m, self.x = model, None
+        self._batch, self._picture = Batch, Batch.picture
+        pic = Batch.picture
+
+        def picture(bt, x, importance=False):       # (the solves' pictures: keep the walkers they are of)
             if not importance:
                 self.x = x
-            return pic(x, importance)
+            return pic(bt, x, importance)
 
-        model._picture = picture
+        Batch.picture = picture
+
+    def close(self):
+        self._batch.picture = self._picture
 
     def begin(self, kind, title, total=None):
         self._on = kind == "forward" and not self._done
@@ -162,22 +154,26 @@ class _FirstForward:
         return self._on
 
     def _shapes(self):
-        """(X, Y, 8, 8): per column of voxels, the walkers in 8 x 8 cells of each voxel's x-y face
-        (the shape its 10 quadratics give, summed over directions and the column's voxels)."""
+        """(X, Y, 10): per column of voxels, the walkers' quadratics (each voxel's, in its own frame
+        [0, 1)^3, summed over the directions and the column's voxels)."""
         m = self.m
-        assert m.k3 == 1, "one bin per voxel"
-        x = self.x.numpy().reshape(-1, 10)                     # (states, the 10 quadratics)
+        x = self.x.numpy().reshape(-1, 10)                     # (states, the 10 quadratics; one channel)
         C = np.zeros((len(m.ijk), 10))
         np.add.at(C, m.d_evox.numpy(), x)
-        out = np.zeros(m.shape[:2] + (8, 8))
-        np.add.at(out, (m.ijk[:, 0], m.ijk[:, 1]), _xy_grid(C))
-        return out.astype(np.float32)
+        out = np.zeros(m.shape[:2] + (10,))
+        np.add.at(out, (m.ijk[:, 0], m.ijk[:, 1]), C)
+        return out
 
     def add(self, n, vol, note=""):
         if self._on:
             self.frames.append(np.asarray(vol, np.float32).sum(2))
-            self.clouds.append(self._shapes())
+            self.shapes.append(self._shapes())
             self.steps.append(n)
+
+    def add_rows(self, n, rows, note=""):
+        for kind, vol in rows:
+            if kind == "forward":
+                self.add(n, vol, note)
 
     def end(self):
         if self._on:
@@ -188,22 +184,40 @@ class _FirstForward:
 def bundle(params, points):
     """The bend's bundle (walkers launched from both caps, those ending in the other): its density
     (path length per voxel, mm), expected and launched walkers, and the first forward's walkers
-    per voxel step by step (frames, (steps, X, Y); clouds, (steps, X, Y, 8, 8), the shape per column;
+    per voxel step by step (frames, (steps, X, Y); shapes, (steps, X, Y, 10), the quadratics per column;
     steps)."""
     def run():
         ph = bend(**params)
         m = model(ph, points)
         rec = _FirstForward(m)
         m.movie = rec
-        res = m.bundle(dict(name="bend", include=[], exclude=None, start=ph["start"], end=ph["end"]))
+        try:
+            res = m.bundle(dict(name="bend", include=[], exclude=None, start=ph["start"], end=ph["end"]))
+        finally:
+            rec.close()
         m.movie = None
         m.release()
         return dict(density=res.density, expected=np.float64(res.info["expected_bundle_streamlines"]),
                     launched=np.float64(res.info["launched_walkers"]), frames=np.stack(rec.frames),
-                    clouds=np.stack(rec.clouds),
+                    shapes=np.stack(rec.shapes),
                     steps=np.asarray(rec.steps))
 
     return _cached("bundle", dict(params, points=points), run)
+
+
+def flow(params, points):
+    """The bend's bundle current (mpat.flowlines' input, from Galerkin.flowlines): density (X, Y, Z),
+    current (X, Y, Z, 3; mm-scaled, from the launch end to the other), launch and target (the end ROIs)."""
+    def run():
+        ph = bend(**params)
+        m = model(ph, points)
+        m.flowlines = True
+        m.bundle(dict(name="bend", include=[], exclude=None, start=ph["start"], end=ph["end"]))
+        f = m.flow
+        m.release()
+        return {k: np.asarray(f[k]) for k in ("density", "current", "launch", "target")}
+
+    return _cached("flow", dict(params, points=points), run)
 
 
 def connect(params, points):

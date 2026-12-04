@@ -38,7 +38,7 @@ def make():
     peak = exact.max()
     norm = LogNorm(peak * 1e-3, peak)
     cm = P.mass_cmap()
-    fig = plt.figure(figsize=(12, 4.6))
+    fig = plt.figure(figsize=(11.0, 4.8))
     gs = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1.15], wspace=0.08)
     a_mc, a_ex, a_err = (fig.add_subplot(gs[i]) for i in range(3))
     floor = peak * 1e-3

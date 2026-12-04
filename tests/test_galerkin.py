@@ -125,24 +125,6 @@ def test_long_step_launches():
     assert abs(r.info["endpoint_mass_check"] - 1) < 1e-5
 
 
-def test_fine_bytes_estimate():
-    """Bundles._fine_bytes (the check before a solve in finer bins) is near what the fine model
-    takes with points (the default): its build's arrays and the solve's two states and landings --
-    not several times more, as when it counted a table per point."""
-    from dataclasses import replace
-
-    import warp as wp
-
-    sh, wm, absorb, spec = _tube()
-    cfg = replace(CFG, bins=2, points=3, stop="interp")
-    b = Bundles(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV, stop_map=wm.astype(np.float32))
-    est = b._fine_bytes(wm, b._model(b.coarse)) - 2e8
-    fine = b._model(cfg, wm)
-    took = sum(v.capacity for v in vars(fine).values() if isinstance(v, wp.array))
-    took += 80 * fine.P * fine.k3 + 40 * fine.Lt * fine.k3
-    assert 0.7 * took < est < 1.5 * took
-
-
 def test_launch_from_one_end():
     """Walkers launched from one end only, and only in some directions: the both-ways bundle is
     the sum of the two one-way bundles, and the ungated one-way bundle the sum of the two
@@ -161,7 +143,6 @@ def test_launch_from_one_end():
                       one["start"].info["launched_walkers"] + one["end"].info["launched_walkers"], rtol=1e-6)
     v = np.array([0.3, 1.0, 0.07])                    # no sphere direction exactly perpendicular
     half = [m.bundle({**spec, "launch": spec["end"], "launch_dir": s * v}) for s in (1, -1)]
-    assert m.launch_dir == (0.0, 0.0, 0.0)
     assert np.isclose(sum(h.info["expected_bundle_streamlines"] for h in half), ex[2], rtol=1e-5)
     assert np.allclose(half[0].density + half[1].density, one["end"].density, rtol=1e-4, atol=1e-6)
     assert np.isclose(sum(h.info["launched_walkers"] for h in half), one["end"].info["launched_walkers"], rtol=1e-6)
@@ -206,23 +187,6 @@ def test_include_and_exclude():
     assert x.density[half].max() == 0
     assert 0 < x.info["expected_bundle_streamlines"] < 0.8 * base.info["expected_bundle_streamlines"]
     assert x.info["transport_identity"] < 1e-5
-
-
-def test_bins():
-    """Finer bins: a voxel solve, then 2^3 bins within its bundle's region; every walker still
-    accounted for, and the bundle about the voxel solve's (each voxel's own fODF in its bins: the
-    default, interpolated from every voxel, blends the tube's near-isotropic surroundings into
-    its wall bins and loses most of this thin bundle -- test_interp)."""
-    sh, wm, absorb, spec = _tube()
-    cfg = GalerkinConfig(sphere="repulsion100", tol=1e-6, step_unit="vox", bins=2, interp="")
-    model = Bundles(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV)
-    r = model.bundle(spec)
-    i = r.info
-    assert i["bins_per_voxel_side"] == 2 and 0 < i["region_voxels"] <= wm.sum()
-    assert i["transport_identity"] < 1e-5 and abs(i["endpoint_mass_check"] - 1) < 1e-5
-    v = i["voxel_solve"]["expected_bundle_streamlines"]
-    assert abs(i["expected_bundle_streamlines"] / v - 1) < 0.05
-    assert (r.density[~wm] == 0).all()
 
 
 def test_lgn_eighth():
@@ -342,58 +306,87 @@ def test_interleaved():
     assert rows[-1] == ["forward", "backward", "density"] and rows.count(["forward", "backward", "sofar"]) <= 4 * 6
 
 
-def test_bin_fodf():
-    """--galerkin-interp: a bin centered on its voxel's center (the middle one of an odd kb) has the
-    voxel's fODF; one between two voxels has the fODF between theirs."""
-    from mpat.galerkin import bin_fodf, raw_sf
-    from mpat.galerkin import Directions, fodf_on
+def test_point_fodf():
+    """The fODF at a point (the turns at points): at a voxel's center, the voxel's fODF; between two
+    voxels, the fODF between theirs."""
+    from mpat.galerkin import Directions, fodf_on, point_fodf, raw_sf
 
     sh, wm, cls, _ = arc_phantom()
     dirs = Directions("repulsion100", 35.0)
     ijk = np.argwhere(wm)
     sf, rows = raw_sf(sh, ijk, wm.shape, dirs)
-    mid = bin_fodf(sf, rows, ijk, 3, 13, dirs)
+    mid = point_fodf(sf, rows, ijk, dirs)
     assert np.allclose(mid, fodf_on(sh[tuple(ijk.T)], dirs), rtol=1e-4, atol=1e-6)
     assert np.allclose(mid @ dirs.w, 1.0, atol=1e-5)
-    corner = bin_fodf(sf, rows, ijk, 2, 0, dirs)
+    corner = point_fodf(sf, rows, ijk - 0.25, dirs)
     assert np.allclose(corner @ dirs.w, 1.0, atol=1e-5) and not np.allclose(corner, mid, atol=1e-3)
 
 
 def test_interp():
-    """--galerkin-interp: with the same fODF everywhere, interpolating it changes nothing.  In the
-    arc, where it turns, every walker is still accounted for; from the white matter alone ("wm") the
-    bundle is nearly the voxel-fODF one, while "all" blends the near-isotropic fODF around the thin
-    arc into the bins along its walls, where walkers then turn out of it."""
+    """--galerkin-interp (the turns at points): with the same fODF everywhere, where it is
+    interpolated from changes nothing.  In the arc, where it turns, every walker is still accounted
+    for either way; from every voxel ("all") the near-isotropic fODF around the thin arc blends into
+    the points along its walls, where walkers then turn out of it: fewer reach the other end than
+    with the white matter's fODFs alone ("wm")."""
     sh, wm, absorb, spec = _tube()
     same = np.broadcast_to(sh[tuple(np.argwhere(wm)[0])], sh.shape).copy()
-    cfg = GalerkinConfig(sphere="repulsion100", tol=1e-6, step_unit="vox", bins=2, interp="")
+    cfg = GalerkinConfig(**{**CFG.key(), "points": 3})
     assert GalerkinConfig().interp == "all"                                # the default
-    a = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV).bundle(spec)
-    for how in ("wm", "all"):
-        b = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "interp": how}),
-                     device=DEV).bundle(spec)
-        assert np.allclose(a.density, b.density, rtol=1e-5, atol=1e-7)
-        assert np.isclose(a.info["expected_bundle_streamlines"], b.info["expected_bundle_streamlines"], rtol=1e-5)
+    a, b = (Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "interp": how}),
+                     device=DEV).bundle(spec) for how in ("wm", "all"))
+    assert np.allclose(a.density, b.density, rtol=1e-5, atol=1e-7)
+    assert np.isclose(a.info["expected_bundle_streamlines"], b.info["expected_bundle_streamlines"], rtol=1e-5)
 
     sh, wm, cls, reg = arc_phantom()
     absorb = np.where(wm, 0, cls).astype(np.int8)
     arc = dict(name="arc", include=[], exclude=None, start=reg["cap_start"], end=reg["cap_end"])
-    r, m = {}, {}
-    for how in ("", "wm", "all"):
-        m[how] = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "interp": how}),
-                          device=DEV)
-        r[how] = m[how].bundle(arc)
+    r = {}
+    for how in ("wm", "all"):
+        r[how] = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "interp": how}),
+                          device=DEV).bundle(arc)
         i = r[how].info
         assert i["transport_identity"] < 1e-5 and abs(i["endpoint_mass_check"] - 1) < 1e-5
-        assert all(s["forward"]["converged"] for s in i["solves"])
-    assert m[""].d_efw.shape == (m[""].P, 1) and m["wm"].d_efw.shape == (m["wm"].P, 8)
-    assert "interp" not in r[""].info["config"] and r["wm"].info["config"]["interp"] == "wm"
+        assert all(s["forward"]["converged"] for s in i["solves"]) and i["config"]["interp"] == how
     e = {k: v.info["expected_bundle_streamlines"] for k, v in r.items()}
-    assert 0 < abs(e["wm"] / e[""] - 1) < 0.02
-    assert 1e-4 < np.abs(r["wm"].density - r[""].density).sum() / r[""].density.sum() < 0.05
-    assert e["all"] < 0.5 * e[""]
+    assert 0 < e["all"] < e["wm"]
     with pytest.raises(ValueError):
         Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "interp": "grey"}), device=DEV)
+
+
+def test_persistence():
+    """persistence_memory (voxels): off gives the cone's plain turn (prior 1, the key without it); on,
+    the persistence length is 2 memory side / sigma_f^2 (sigma_f lobe_sigma over the walkers' voxels,
+    a plausible lobe width), the prior a Gaussian of sigma sqrt(2 step / it), every walker is still
+    accounted for (the forward and backward agree, every launched walker ends or is lost), and in the
+    tube fewer walkers leave through its wall, so more reach the far end (at a 20 mm persistence
+    length).  Without points and with them."""
+    from mpat.galerkin import lobe_sigma
+
+    sh, wm, absorb, spec = _tube()
+    for pts in (0, 3):
+        base = GalerkinConfig(**{**CFG.key(), "points": pts})
+        assert "persistence_memory" not in base.key()
+        a = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, base, device=DEV)
+        assert (a.dirs.cw == 1).all() and a.dirs.sigma == 0 and a.persistence == 0
+        ra = a.bundle(spec)
+        sig = lobe_sigma(sh[wm], a.dirs)
+        assert np.radians(3) < sig < np.radians(40)
+        mem = 20.0 * sig ** 2 / (2 * 2.0)                  # voxels: a 20 mm persistence length
+        cfg = GalerkinConfig(**{**base.key(), "persistence_memory": mem})
+        b = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV)
+        assert b.lobe_sigma == sig and np.isclose(b.persistence, 20.0)
+        assert np.isclose(b.dirs.sigma, np.sqrt(2 * b.smm / 20.0))
+        row = np.repeat(np.arange(b.dirs.M), np.diff(b.dirs.cptr))
+        cos = np.sum(b.dirs.v[row] * b.dirs.v[b.dirs.cidx], 1)
+        assert np.allclose(b.dirs.cw, np.exp(-0.5 * (np.arccos(np.clip(cos, -1, 1)) / b.dirs.sigma) ** 2), atol=1e-6)
+        rb = b.bundle(spec)
+        i = rb.info
+        assert i["transport_identity"] < 1e-5 and abs(i["endpoint_mass_check"] - 1) < 1e-5
+        assert i["config"]["persistence_memory"] == mem
+        assert i["expected_bundle_streamlines"] > 1.02 * ra.info["expected_bundle_streamlines"]
+    with pytest.raises(ValueError):
+        Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**CFG.key(), "persistence_memory": -1.0}),
+                 device=DEV)
 
 
 def test_points():
@@ -401,20 +394,21 @@ def test_points():
     nothing (the points integrate products of the quadratics exactly); fewer than 3 are refused.
     In the arc, the forward and backward solves still agree (the turn's transpose is exact), and
     seeded walkers match walkers sampled one by one that turn by the fODF at their own point
-    (galerkin_mc.monte_carlo_seeds_points)."""
+    (galerkin_mc.monte_carlo_seeds_points) to a percent with 4^3 points a voxel (3^3: 4-5% high
+    there; 5^3: 2%; 6^3: under 1%)."""
     pytest.importorskip("numba")
     from galerkin_mc import monte_carlo_seeds_points
 
     sh, wm, absorb, spec = _tube()
     same = np.broadcast_to(sh[tuple(np.argwhere(wm)[0])], sh.shape).copy()
-    for bins in (1, 2):
-        cfg = GalerkinConfig(sphere="repulsion100", tol=1e-6, step_unit="vox", bins=bins, interp="")
-        a = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV).bundle(spec)
-        b = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "points": 3}),
+    cfg = GalerkinConfig(sphere="repulsion100", tol=1e-6, step_unit="vox")
+    a = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV).bundle(spec)
+    for pts in (3, 4):
+        b = Galerkin(same, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "points": pts}),
                      device=DEV).bundle(spec)
         assert np.allclose(a.density, b.density, rtol=1e-4, atol=1e-7)
         assert np.isclose(a.info["expected_bundle_streamlines"], b.info["expected_bundle_streamlines"], rtol=1e-5)
-        assert b.info["config"]["points"] == 3 and "points" not in a.info["config"]
+        assert b.info["config"]["points"] == pts and "points" not in a.info["config"]
     with pytest.raises(ValueError):
         Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, GalerkinConfig(**{**cfg.key(), "points": 2}), device=DEV)
 
@@ -422,7 +416,7 @@ def test_points():
     absorb = np.where(wm, 0, cls).astype(np.int8)
     S, E = reg["cap_start"], reg["cap_end"]
     arc = dict(name="arc", include=[], exclude=None, start=S, end=E)
-    m = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**CFG.key(), "bins": 2, "points": 3}), device=DEV)
+    m = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**CFG.key(), "points": 4}), device=DEV)
     i = m.bundle(arc).info
     assert i["transport_identity"] < 1e-5 and abs(i["endpoint_mass_check"] - 1) < 1e-5
     ijk = np.argwhere(wm)
@@ -438,17 +432,16 @@ def test_points():
 
 def test_seeded():
     """Galerkin.seeded against walkers sampled one by one from the same seeds (galerkin_mc): in the
-    arc, seeds in its middle, both halves (a bidirectional streamline) and one-sided starts, in
-    2^3 bins (1^3 bins is about 1.5% high there, as test_monte_carlo's bundle); the backward
-    solves agree with the forward's ends."""
+    arc, seeds in its middle, both halves (a bidirectional streamline) and one-sided starts (the
+    scheme, a quadratic per voxel, is about 1.5% high there, as test_monte_carlo's bundle); the
+    backward solves agree with the forward's ends."""
     pytest.importorskip("numba")
     from galerkin_mc import monte_carlo_seeds
 
     sh, wm, cls, reg = arc_phantom()
     absorb = np.where(wm, 0, cls).astype(np.int8)
     S, E = reg["cap_start"], reg["cap_end"]
-    m = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, GalerkinConfig(**{**CFG.key(), "bins": 2, "interp": ""}),
-                 device=DEV)                 # the sampled walkers turn by each voxel's own fODF
+    m = Galerkin(sh, (1.0, 1.0, 1.0), wm, absorb, CFG, device=DEV)   # (the sampled walkers turn by each voxel's fODF)
     ijk = np.argwhere(wm)
     mid = ijk[np.abs(np.argsort(np.argsort(ijk[:, 0])) - len(ijk) // 2) < 6]
     rng = np.random.default_rng(1)
@@ -688,7 +681,7 @@ def test_stop_map_own_grid():
     A[0, 2], A[0, 3] = -1.0, vol.shape[2] - 1                         # z' = (Z - 1) - z
     A[1, 0] = A[2, 1] = A[3, 3] = 1.0
     assert np.allclose(stop_value((vol2, A), pos), stop_value(vol, pos))
-    D = point_domain((vol, np.eye(4)), vol.shape, 0.75, 1, 3)
+    D = point_domain((vol, np.eye(4)), vol.shape, 0.75, 3)
     qu, _ = gauss_points(3)
     want = np.zeros(vol.shape, bool)
     for ijk in np.ndindex(vol.shape):
@@ -702,45 +695,53 @@ def test_point_turns_match_host():
         xn(p)_j = sum_q wq(q) fq(p, q) phi_j(u_q) sum_{l in the cone of p's direction} zq(l, q) (y(l) . phi(u_q))
     (fq: f w at the point, point_fodf's fODF; zq: 1 / the landing's cone's f w there), with about
     half the voxels given nothing to turn (the active set); and the backward turn its transpose,
-    <g, F y> = <B g, y>.  In 1^3 and 2^3 bins."""
+    <g, F y> = <B g, y>.  One channel and three (2 a thread block: each its own walkers), with 3^3
+    and 4^3 points, and with a turning prior (persistence_memory: each cone entry weighted, in Z and
+    in the cone sums alike)."""
+    from mpat.channels import Batch
     from mpat.galerkin import point_fodf, raw_sf
 
     sh, wm, absorb, _ = _tube()
-    for bins in (1, 2):
-        cfg = GalerkinConfig(**{**CFG.key(), "bins": bins, "points": 3, "interp": ""})
+    for pts, mem, B in ((3, 0.0, 1), (4, 0.0, 3), (3, 0.25, 2)):
+        cfg = GalerkinConfig(**{**CFG.key(), "points": pts, "persistence_memory": mem})
         m = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV)
-        kb, M, Q = m.kb, m.dirs.M, m.Q
-        rng = np.random.default_rng(bins)
-        y = rng.random((m.Lt, m.k3, 10))
-        g = rng.random((m.P, m.k3, 10))
+        M, Q = m.dirs.M, m.Q
+        rng = np.random.default_rng(pts)
+        y = rng.random((m.Lt, B, 10))
+        g = rng.random((m.P, B, 10))
         dead = rng.random(m.Nv) < 0.5
         lidx, eidxT = m.d_lidx.numpy(), m.d_eidxT.numpy()
         y[lidx[dead][lidx[dead] >= 0]] = 0.0
         g[eidxT[dead][eidxT[dead] >= 0]] = 0.0
-        m.ybuf = m._vec10(m.Lt)
-        wp.copy(m.ybuf, wp.array(y.astype(np.float32), dtype=m.K.vec10, device=DEV))
-        xn = wp.zeros((m.P, m.k3), dtype=m.K.vec10, device=DEV)
-        m._fwd_turn(xn)
+        bt = Batch(m, B, bc=2)
+        bt._ybuf = bt.vec10(m.Lt)                   # (every landing, whatever the slabs' ring)
+        w0, m.W = m.W, m.Lt
+        bt.ybuf.f.assign(y.astype(np.float32).reshape(m.Lt, B * 10))
+        xn = bt.state()
+        bt.fwd_turn(xn)
         got = xn.numpy().astype(np.float64)
-        m._bwd_turn(wp.array(g.astype(np.float32), dtype=m.K.vec10, device=DEV),
-                    wp.array(np.ones(m.Nv, np.uint8), dtype=wp.uint8, device=DEV))
-        h = m.ybuf.numpy().astype(np.float64)
+        bt.bwd_turn(bt.state(g), bt.grids([np.zeros(wm.shape)] * B))
+        h = bt.ybuf.numpy().astype(np.float64)
+        m.W = w0
         sf, rows = raw_sf(sh, m.ijk, wm.shape, m.dirs)
         ev, ed = m.d_evox.numpy(), m.d_edir.numpy()
         lv, ld = m.d_lvox.numpy(), m.d_ldir.numpy()
         cone = np.zeros((M, M))
+        th = np.arccos(np.clip(m.dirs.v @ m.dirs.v.T, -1, 1))
         for d in range(M):
             cone[d, m.dirs.cidx[m.dirs.cptr[d]:m.dirs.cptr[d + 1]]] = 1.0
+        if mem:
+            assert np.isclose(m.dirs.sigma, np.sqrt(2 * m.smm / m.persistence))
+            cone *= np.exp(-0.5 * (th / m.dirs.sigma) ** 2)
         phi = basis(m.qu)
         want = np.zeros_like(got)
-        for s in range(m.k3):
-            sub = np.array([s // (kb * kb), (s // kb) % kb, s % kb])
-            for q in range(Q):
-                fw = point_fodf(sf, rows, m.ijk + (sub + m.qu[q]) / kb - 0.5, m.dirs).astype(np.float64) * m.dirs.w
-                Z = (fw @ cone.T)[lv, ld]
+        for q in range(Q):
+            fw = point_fodf(sf, rows, m.ijk + m.qu[q] - 0.5, m.dirs).astype(np.float64) * m.dirs.w
+            Z = (fw @ cone.T)[lv, ld]
+            for c in range(B):
                 a = np.zeros((m.Nv, M))
-                a[lv, ld] = np.divide(1.0, Z, out=np.zeros_like(Z), where=Z > 0) * (y[:, s] @ phi[q])
-                want[:, s] += (m.qw[q] * fw[ev, ed] * (a @ cone.T)[ev, ed])[:, None] * phi[q][None, :]
+                a[lv, ld] = np.divide(1.0, Z, out=np.zeros_like(Z), where=Z > 0) * (y[:, c] @ phi[q])
+                want[:, c] += (m.qw[q] * fw[ev, ed] * (a @ cone.T)[ev, ed])[:, None] * phi[q][None, :]
         assert np.abs(want).max() > 0
         assert np.allclose(got, want, rtol=1e-4, atol=1e-5 * np.abs(want).max())
         assert np.isclose((g * got).sum(), (h * y).sum(), rtol=1e-4)

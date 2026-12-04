@@ -1,4 +1,4 @@
-"""The turns at points: each part of a bin's walkers turns by the fODF where it is.
+"""The turns at points: each part of a voxel's walkers turns by the fODF where it is.
 
 The fODF at a point is the clipped fODF trilinear from the 8 voxel centers around it,
 thresholded and normalized as galerkin.point_fodf.  The pt_*_k kernels compute it on the
@@ -9,8 +9,8 @@ import os
 
 import warp as wp
 
-from .globals import DEAD, vec10
-from .helpers import corner_d, f3_d, steer_d
+from .globals import DEAD, STOPPED, vec10
+from .helpers import arow_d, corner_d, f3_d, steer_d
 
 wp.set_module_options({"enable_backward": False})
 
@@ -98,47 +98,25 @@ def pt_state_k(evox: wp.array(dtype=wp.int32),
                edir: wp.array(dtype=wp.int32),
                fd:   wp.array2d(dtype=wp.float32),
                efw:  wp.array2d(dtype=wp.float32),     # in/out
-               b:    int,                              # the bin (column of efw)
                qw:   float):                           # the point's quadrature weight
-    # each state's f w at the point, times qw, into efw[:, b] (the bin's mean)
+    # each state's f w at the point, times qw, into efw (its mean over the voxel's points)
     p = wp.tid()
-    efw[p, b] = efw[p, b] + qw * fd[evox[p], edir[p]]
-
-
-@wp.kernel
-def pt_landing_k(lvox:  wp.array(dtype=wp.int32),
-                 ldir:  wp.array(dtype=wp.int32),
-                 fd:    wp.array2d(dtype=wp.float32),
-                 conep: wp.array(dtype=wp.int32),
-                 conei: wp.array(dtype=wp.int32),
-                 tab:   wp.array2d(dtype=wp.float32),  # out
-                 col:   int):
-    # each landing's 1 / (its cone's f w at the point), 0 if none
-    l = wp.tid()
-    v = lvox[l]
-    m = ldir[l]
-    z = float(0.0)
-    for c in range(conep[m], conep[m + 1]):
-        z += fd[v, conei[c]]
-    x = float(0.0)
-    if z > 0.0:
-        x = 1.0 / z
-    tab[l, col] = x
+    efw[p, 0] = efw[p, 0] + qw * fd[evox[p], edir[p]]
 
 
 # ================================================================== the launch shape
 def fused_block(M):
-    """Threads per bin of the turns at points: one per direction, padded to a whole warp."""
+    """Threads per block of the turns at points: one per direction, padded to a whole warp."""
     return ((M + 31) // 32) * 32
 
 
 def fused_regs(block, regs_per_sm=65536, blocks=2):
     """The register cap that lets ``blocks`` blocks of ``block`` threads share an SM (64K registers
-    on every recent NVIDIA GPU; allocated in steps of 8 per thread), or 0 (no cap needed: 255 or
-    more).  symmetric362 (384 threads): 80, measured fastest on an RTX 5080 (Laptop): 5.9 / 5.1 ms
+    on every recent NVIDIA GPU; allocated in steps of 8 per thread, and to warps in groups of 4, one
+    a sub-partition: 736 threads take 768's registers), or 0 (no cap needed: 255 or more).  symmetric362 (384 threads): 80, measured fastest on an RTX 5080 (Laptop): 5.9 / 5.1 ms
     per forward / backward turn on ISMRM's ILF, against 7.6 / 6.5 uncapped (96 registers) and 6.3
     / 5.3 at 64."""
-    cap = (regs_per_sm // (blocks * block)) // 8 * 8
+    cap = (regs_per_sm // (blocks * -(-block // 128) * 128)) // 8 * 8
     return 0 if cap >= 255 else int(cap)
 
 
@@ -149,39 +127,50 @@ def regs_cap(MP, blocks):
 
 
 # ================================================================== the turns at points
-def fused_point_kernels(M):
-    """(fwd_fused_k, bwd_fused_k) for M directions, a thread block per bin:
+def fused_kernels(M, BC):
+    """(fwd_fused_k, bwd_fused_k) for M directions, BC channels per thread block: a block per
+    (voxel v0 + i, chunk), chunk k turning channels k BC .. k BC + BC - 1 (v0: a slab's first
+    voxel; landing l in row l % W of the buffer).  Per channel:
         xn(p)_j = sum_q wq(q) fq(p, q) phi_j(u_q) sum_{l in the cone of p's direction} zq(l, q) (y(l) . phi(u_q))
-    -- each part of a bin's walkers turns by the fODF where it is (fq: f w at Gauss point q;
+    -- each part of a voxel's walkers turns by the fODF where it is (fq: f w at Gauss point q;
     zq: 1 / its cone's f w there), projected back onto the quadratics.  Backward, its exact
     transpose:
         h(l)_i = sum_q zq(l, q) phi_i(u_q) sum_{p in the cone of l's direction} wq(q) fq(p, q) (g(p) . phi(u_q))
 
-    With ``use_stop``, a point flagged in ``stopq`` (Nv, kb^3 Q) is where walkers stop (pyAFQ's
+    With ``use_stop``, a point flagged in ``stopq`` (Nv, Q) is where walkers stop (pyAFQ's
     interpolated stopping): forward, the walkers landed there end in its voxel (added to
     ``ends``) and do not turn; backward, landing there is worth tgrid of its voxel.  With
     ``steer``, each direction's fODF is tilted toward its peak's bend (steer_d), the same in both.
 
     Laid out for latency: a thread per direction (block fused_block(M)) keeps in its registers
-    what is fixed over the bin -- its landing and state entries, w, its cone's range, the walkers
-    that landed (forward) or the importance of its state (backward), its 8 corner fODF values
-    and its accumulated coefficients -- so that the loop over the points reads only the two
-    shared tiles the cone sums need (the fODF at the point, and the walkers per landing) and the
-    cone indices (uint16).  Shared memory: 2 floats per direction.
+    what is fixed over the voxel -- its landing and state entries, w, its cone's range, its 8
+    corner fODF values -- so that the loop over the points reads only the shared tiles the cone
+    sums need and the cone indices (uint16).
 
-    The active set: a bin with nothing to turn (no walkers landed; backward, states worth nothing
-    and no stop-point source) writes zeros and returns -- exact (zero in, zero out), and most of
-    the domain early in a solve launched from ROIs.  Every shared write is made by every thread
-    (a block-wide sync follows it).
+    The active set: a voxel with nothing to turn (no walkers landed; backward, states worth
+    nothing and no stop-point source) writes zeros and returns -- exact (zero in, zero out), and
+    most of the domain early in a solve launched from ROIs.  Every shared write is made by every
+    thread (a block-wide sync follows it).
 
-    Registers per thread are capped so that two blocks share an SM (fused_regs: 80 at 384
-    threads); MPAT_GALERKIN_FUSED_REGS=N sets another cap (0: the compiler's choice)."""
+    The fODF at each point -- its corners, the threshold, the normalization, each landing's cone
+    sum -- is computed once and shared by the BC channels; per channel, each thread keeps its
+    landing's walkers (forward) or its state's importance (backward) and its accumulated
+    coefficients in registers (20 floats a channel), and the cone sums read a (directions, BC)
+    tile.
+
+    The register cap: with BC 1, two blocks share an SM (fused_regs: 80 at 384 threads);
+    above, one block an SM (168 at 384 threads) -- a block's threads must fit the SM's 64K
+    registers or it cannot launch at all (CUDA error 701), and more channels need more registers;
+    MPAT_GALERKIN_FUSED_REGS=N: another cap (0: the compiler's choice)."""
     MP = fused_block(M)
-    regs = regs_cap(MP, 2)
-    key = ("fused", M, regs)
+    BC = int(BC)
+    regs = regs_cap(MP, 2 if BC == 1 else 1)
+    key = ("fused", M, BC, regs)
     if key in _TURNS:
         return _TURNS[key]
     opts = {"cuda_max_registers": regs} if regs > 0 else {}
+    matB = wp.types.matrix(shape=(BC, 10), dtype=wp.float32)    # per channel, a row: in registers
+    vecB = wp.types.vector(length=BC, dtype=wp.float32)
 
     # ============================================================== forward
     @wp.kernel(module="unique", **opts)
@@ -192,40 +181,46 @@ def fused_point_kernels(M):
             sf:       wp.array2d(dtype=wp.float32),
             w:        wp.array(dtype=wp.float32),
             thr:      float,
-            # the Gauss points of each bin, in the order they are visited (by corner set)
-            qorder:   wp.array(dtype=wp.int32),     # bin s's t-th point: qorder[s Q + t]
-            qoff:     wp.array(dtype=wp.vec3i),     # point k's lower corner, from its voxel
-            qfrac:    wp.array(dtype=wp.vec3),      # its trilinear fractions
+            # the Gauss points of a voxel, in the order they are visited (by corner set)
+            qorder:   wp.array(dtype=wp.int32),       # the t-th point: qorder[t]
+            qoff:     wp.array(dtype=wp.vec3i),       # point k's lower corner, from its voxel
+            qfrac:    wp.array(dtype=wp.vec3),        # its trilinear fractions
             Q:        int,
-            wq:       wp.array(dtype=wp.float32),   # its weight
-            phi:      wp.array(dtype=vec10),        # the quadratics there
+            wq:       wp.array(dtype=wp.float32),     # its weight
+            phi:      wp.array(dtype=vec10),          # the quadratics there
             # landings, states and cones
             lidx:     wp.array2d(dtype=wp.int32),
             eidxT:    wp.array2d(dtype=wp.int32),
             conep:    wp.array(dtype=wp.int32),
             conei:    wp.array(dtype=wp.uint16),
+            conew:    wp.array(dtype=wp.float32),     # each cone entry's turning prior (1: none)
             # the walkers landed (a ring of W rows)
             y:        wp.array2d(dtype=vec10),
             # stopping at points
             stopq:    wp.array2d(dtype=wp.uint8),
             use_stop: int,
-            ends:     wp.array(dtype=wp.float64),   # out: the walkers stopped, per voxel
-            # out
-            xn:       wp.array2d(dtype=vec10),
+            ends:     wp.array2d(dtype=wp.float64),   # out: ends[channel, voxel], the walkers stopped
+            xn:       wp.array2d(dtype=vec10),        # out
             # steering
             omega:    wp.array(dtype=wp.vec3),
             kpk:      wp.array2d(dtype=wp.vec3),
             kpu:      wp.array2d(dtype=wp.vec3),
             steer:    int,
-            W:        int):
-        v, s, m = wp.tid()              # a block per (voxel v, bin s); thread m: direction m (m >= M: padding)
+            B:        int,                            # channels
+            act:      wp.array(dtype=wp.uint8),
+            W:        int,
+            v0:       int):                           # the slab's first voxel
+        vt, ch, m = wp.tid()            # a block per (voxel, chunk); thread m: direction m (m >= M: padding)
+        v = vt + v0
+        c0 = ch * BC                    # the chunk's first channel
 
-        F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")     # the fODF at the point
-        A = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")     # per landing: what its cone sums
-        SY = wp.tile_zeros(shape=1, dtype=wp.float32, storage="shared")     # a barrier
+        F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
+        A = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
+        AC = wp.tile_zeros(shape=(MP, BC), dtype=wp.float32, storage="shared")
+        SY = wp.tile_zeros(shape=1, dtype=wp.float32, storage="shared")
         vi = vijk[v]
 
-        # Fixed over the bin: this thread's direction m
+        # Fixed over the voxel: this thread's direction m, and each channel's walkers landed
         l = int(-1)
         p = int(-1)
         wm = float(0.0)
@@ -238,50 +233,55 @@ def fused_point_kernels(M):
             q0 = conep[m]
             q1 = conep[m + 1]
         em = steer_d(m, M, v, steer, omega, kpk, kpu)
-        yv = vec10()
-        if l >= 0:
-            yv = y[l % W, s]
+        Y = matB()
+        nz = float(0.0)
+        for j in range(wp.static(BC)):
+            c = c0 + j
+            if l >= 0 and c < B:
+                if act[c] != STOPPED:
+                    Y[j] = y[l % W, c]
+                    nz += wp.length_sq(Y[j])
 
-        # The active set: a bin no walker has landed in (all exactly zero) turns none -- its states get 0
-        F[m] = wp.length_sq(yv)
+        # The active set: a voxel no walker of these channels has landed in turns none -- its states get 0
+        F[m] = nz
         if wp.tile_sum(F)[0] == 0.0:
             if p >= 0:
-                xn[p, s] = vec10()
+                for j in range(wp.static(BC)):
+                    c = c0 + j
+                    if c < B:
+                        xn[p, c] = vec10()
             return
 
-        out = vec10()
-        c0 = float(0.0)
-        c1 = float(0.0)
-        c2 = float(0.0)
-        c3 = float(0.0)
-        c4 = float(0.0)
-        c5 = float(0.0)
-        c6 = float(0.0)
-        c7 = float(0.0)
+        O = matB()
+        ST = vecB()
+        c_0 = float(0.0)
+        c_1 = float(0.0)
+        c_2 = float(0.0)
+        c_3 = float(0.0)
+        c_4 = float(0.0)
+        c_5 = float(0.0)
+        c_6 = float(0.0)
+        c_7 = float(0.0)
         px = int(-9)
         py = int(-9)
         pz = int(-9)
-        stopped = float(0.0)
 
-        # The bin's points, one at a time; this is where the time goes
         for t in range(Q):
-            SY[0] = 0.0         # a barrier (Warp syncs after a shared write): the last point's cone sums are done
-            k = qorder[s * Q + t]
+            SY[0] = 0.0         # a barrier: the last point's cone sums are done
+            k = qorder[t]
 
-            # A stop point: the walkers landed here end in this voxel, and do not turn
+            # A stop point: the walkers landed here end in this voxel
             st = int(0)
             if use_stop != 0:
-                st = int(stopq[v, s * Q + k])
+                st = int(stopq[v, k])
             if st != 0:
-                a = float(0.0)
                 if l >= 0:
-                    a = wq[k] * wp.dot(yv, phi[k])
-                A[m] = a
-                stopped += wp.tile_sum(A)[0]
+                    for j in range(wp.static(BC)):
+                        ST[j] = ST[j] + wq[k] * wp.dot(Y[j], phi[k])
                 continue
 
-            # The 8 corners around the point, loaded only when they change (points go corner set by corner set)
-            off = qoff[s * Q + k]
+            # The 8 corners
+            off = qoff[k]
             if off[0] != px or off[1] != py or off[2] != pz:
                 px = off[0]
                 py = off[1]
@@ -289,22 +289,22 @@ def fused_point_kernels(M):
                 bx = vi[0] + px
                 by = vi[1] + py
                 bz = vi[2] + pz
-                c0 = corner_d(rows, sf, bx, by, bz, m, M)
-                c1 = corner_d(rows, sf, bx, by, bz + 1, m, M)
-                c2 = corner_d(rows, sf, bx, by + 1, bz, m, M)
-                c3 = corner_d(rows, sf, bx, by + 1, bz + 1, m, M)
-                c4 = corner_d(rows, sf, bx + 1, by, bz, m, M)
-                c5 = corner_d(rows, sf, bx + 1, by, bz + 1, m, M)
-                c6 = corner_d(rows, sf, bx + 1, by + 1, bz, m, M)
-                c7 = corner_d(rows, sf, bx + 1, by + 1, bz + 1, m, M)
+                c_0 = corner_d(rows, sf, bx, by, bz, m, M)
+                c_1 = corner_d(rows, sf, bx, by, bz + 1, m, M)
+                c_2 = corner_d(rows, sf, bx, by + 1, bz, m, M)
+                c_3 = corner_d(rows, sf, bx, by + 1, bz + 1, m, M)
+                c_4 = corner_d(rows, sf, bx + 1, by, bz, m, M)
+                c_5 = corner_d(rows, sf, bx + 1, by, bz + 1, m, M)
+                c_6 = corner_d(rows, sf, bx + 1, by + 1, bz, m, M)
+                c_7 = corner_d(rows, sf, bx + 1, by + 1, bz + 1, m, M)
 
-            # The fODF at the point: trilinear, thresholded, times w
-            fr = qfrac[s * Q + k]
+            # The fODF at the point, once for all the chunk's channels
+            fr = qfrac[k]
             gx = 1.0 - fr[0]
             gy = 1.0 - fr[1]
             gz = 1.0 - fr[2]
-            val = (gx * (gy * (gz * c0 + fr[2] * c1) + fr[1] * (gz * c2 + fr[2] * c3))
-                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7))) * em
+            val = (gx * (gy * (gz * c_0 + fr[2] * c_1) + fr[1] * (gz * c_2 + fr[2] * c_3))
+                   + fr[0] * (gy * (gz * c_4 + fr[2] * c_5) + fr[1] * (gz * c_6 + fr[2] * c_7))) * em
             F[m] = val
             cut = thr * wp.tile_max(F)[0]
             x = val
@@ -315,31 +315,46 @@ def fused_point_kernels(M):
             tot = wp.tile_sum(A)[0]
 
             if tot > 0.0:
-                # Normalized: f w
                 f = fw / tot
-                F[m] = f
-
-                # Each landing: its walkers at the point / its cone's f w
-                a = float(0.0)
+                F[m] = f                                        # f w, normalized (shared by the channels)
+                z = float(0.0)
                 if l >= 0:
-                    z = float(0.0)
                     for q in range(q0, q1):
-                        z += F[int(conei[q])]
-                    if z > 0.0:
-                        a = wp.dot(yv, phi[k]) / z
-                A[m] = a
+                        z += conew[q] * F[int(conei[q])]
 
-                # Each state: f w x its cone's walkers, projected onto the quadratics
+                # Each landing, channel by channel: its walkers / its cone's f w
+                for j in range(wp.static(BC)):
+                    a = float(0.0)
+                    if l >= 0 and z > 0.0:
+                        a = wp.dot(Y[j], phi[k]) / z
+                    AC[m, j] = a
+
+                # Each state, channel by channel: f w x its cone's walkers
                 if p >= 0 and f != 0.0:
-                    acc = float(0.0)
+                    accs = vecB()
                     for q in range(q0, q1):
-                        acc += A[int(conei[q])]
-                    out = out + (wq[k] * f * acc) * phi[k]
+                        i = int(conei[q])
+                        cw = conew[q]
+                        for j in range(wp.static(BC)):
+                            accs[j] = accs[j] + cw * AC[i, j]
+                    for j in range(wp.static(BC)):
+                        O[j] = O[j] + (wq[k] * f * accs[j]) * phi[k]
 
         if p >= 0:
-            xn[p, s] = out
-        if m == 0 and stopped != 0.0:
-            wp.atomic_add(ends, v, wp.float64(stopped))
+            for j in range(wp.static(BC)):
+                c = c0 + j
+                if c < B:
+                    xn[p, c] = O[j]
+
+        # The stopped walkers, channel by channel
+        if use_stop != 0:
+            for j in range(wp.static(BC)):
+                SY[0] = 0.0         # a barrier (Warp syncs after a shared write): the last channel's sum is read
+                A[m] = ST[j]
+                tot = wp.tile_sum(A)[0]
+                c = c0 + j
+                if m == 0 and c < B and tot != 0.0:
+                    wp.atomic_add(ends, c, v, wp.float64(tot))
 
     # ============================================================== backward (the transpose)
     @wp.kernel(module="unique", **opts)
@@ -359,28 +374,31 @@ def fused_point_kernels(M):
             eidxT:    wp.array2d(dtype=wp.int32),
             conep:    wp.array(dtype=wp.int32),
             conei:    wp.array(dtype=wp.uint16),
-            alive:    wp.array(dtype=wp.uint8),
-            # the importance per state
+            conew:    wp.array(dtype=wp.float32),
+            alive:    wp.array2d(dtype=wp.uint8),
             g:        wp.array2d(dtype=vec10),
-            # stopping at points: landing there is worth tgrid of the voxel
             stopq:    wp.array2d(dtype=wp.uint8),
             use_stop: int,
-            tgrid:    wp.array3d(dtype=wp.float32),
-            # out: the importance of landing (a ring of W rows)
-            h:        wp.array2d(dtype=vec10),
+            tgrid:    wp.array4d(dtype=wp.float32),
+            h:        wp.array2d(dtype=vec10),        # out
             omega:    wp.array(dtype=wp.vec3),
             kpk:      wp.array2d(dtype=wp.vec3),
             kpu:      wp.array2d(dtype=wp.vec3),
             steer:    int,
-            W:        int):
-        v, s, m = wp.tid()
+            B:        int,
+            W:        int,
+            v0:       int):
+        vt, ch, m = wp.tid()
+        v = vt + v0
+        c0 = ch * BC
 
-        F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")     # the fODF at the point
-        B = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")     # per state: what the cones sum
+        F = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
+        Bt = wp.tile_zeros(shape=MP, dtype=wp.float32, storage="shared")
+        BCt = wp.tile_zeros(shape=(MP, BC), dtype=wp.float32, storage="shared")
         SY = wp.tile_zeros(shape=1, dtype=wp.float32, storage="shared")
         vi = vijk[v]
 
-        # Fixed over the bin
+        # Fixed over the voxel: direction m; per channel its importance, tgrid here and liveness
         l = int(-1)
         p = int(-1)
         wm = float(0.0)
@@ -393,55 +411,66 @@ def fused_point_kernels(M):
             q0 = conep[m]
             q1 = conep[m + 1]
         em = steer_d(m, M, v, steer, omega, kpk, kpu)
-        gv = vec10()
-        if p >= 0:
-            gv = g[p, s]
-        tv0 = float(0.0)
-        if use_stop != 0:
-            tv0 = tgrid[vi[0], vi[1], vi[2]]
+        G = matB()
+        TV = vecB()
+        LV = vecB()
+        nz = float(0.0)
+        anylive = int(0)
+        for j in range(wp.static(BC)):
+            c = c0 + j
+            if c < B:
+                if alive[arow_d(c, alive), v] != DEAD:
+                    LV[j] = 1.0
+                    anylive = 1
+                if p >= 0:
+                    G[j] = g[p, c]
+                    nz += wp.length_sq(G[j])
+                if use_stop != 0:
+                    TV[j] = tgrid[c, vi[0], vi[1], vi[2]]
+                    nz += wp.abs(TV[j])
 
-        # The active set: a bin whose states are worth exactly nothing, with no stop-point source
-        # (tgrid 0 here), gives its landings 0
-        F[m] = wp.length_sq(gv)
-        if wp.tile_sum(F)[0] == 0.0 and tv0 == 0.0:
+        # The active set: states worth exactly nothing, with no stop-point source, give their landings 0
+        F[m] = nz
+        if wp.tile_sum(F)[0] == 0.0:
             if l >= 0:
-                h[l % W, s] = vec10()
+                for j in range(wp.static(BC)):
+                    c = c0 + j
+                    if c < B:
+                        h[l % W, c] = vec10()
             return
 
-        out = vec10()
-        c0 = float(0.0)
-        c1 = float(0.0)
-        c2 = float(0.0)
-        c3 = float(0.0)
-        c4 = float(0.0)
-        c5 = float(0.0)
-        c6 = float(0.0)
-        c7 = float(0.0)
+        O = matB()
+        c_0 = float(0.0)
+        c_1 = float(0.0)
+        c_2 = float(0.0)
+        c_3 = float(0.0)
+        c_4 = float(0.0)
+        c_5 = float(0.0)
+        c_6 = float(0.0)
+        c_7 = float(0.0)
         px = int(-9)
         py = int(-9)
         pz = int(-9)
-        nq = int(0)                     # a dead voxel: no points, its landings get 0
-        if alive[v] != DEAD:
+        nq = int(0)                     # no channel alive here: no points
+        if anylive != 0:
             nq = Q
-        tv = float(0.0)
-        if use_stop != 0:
-            tv = tgrid[vi[0], vi[1], vi[2]]
 
         for t in range(nq):
-            SY[0] = 0.0         # a barrier: the last point's cone sums are done before F and B are rewritten
-            k = qorder[s * Q + t]
+            SY[0] = 0.0         # a barrier: the last point's cone sums are done before F and the tiles are rewritten
+            k = qorder[t]
 
-            # A stop point: landing here, the walker ends here, worth tgrid of this voxel
+            # A stop point: landing here, the walker ends here, worth the channel's tgrid of this voxel
             st = int(0)
             if use_stop != 0:
-                st = int(stopq[v, s * Q + k])
+                st = int(stopq[v, k])
             if st != 0:
                 if l >= 0:
-                    out = out + (wq[k] * tv) * phi[k]
+                    for j in range(wp.static(BC)):
+                        O[j] = O[j] + (wq[k] * TV[j]) * phi[k]
                 continue
 
             # The 8 corners
-            off = qoff[s * Q + k]
+            off = qoff[k]
             if off[0] != px or off[1] != py or off[2] != pz:
                 px = off[0]
                 py = off[1]
@@ -449,54 +478,61 @@ def fused_point_kernels(M):
                 bx = vi[0] + px
                 by = vi[1] + py
                 bz = vi[2] + pz
-                c0 = corner_d(rows, sf, bx, by, bz, m, M)
-                c1 = corner_d(rows, sf, bx, by, bz + 1, m, M)
-                c2 = corner_d(rows, sf, bx, by + 1, bz, m, M)
-                c3 = corner_d(rows, sf, bx, by + 1, bz + 1, m, M)
-                c4 = corner_d(rows, sf, bx + 1, by, bz, m, M)
-                c5 = corner_d(rows, sf, bx + 1, by, bz + 1, m, M)
-                c6 = corner_d(rows, sf, bx + 1, by + 1, bz, m, M)
-                c7 = corner_d(rows, sf, bx + 1, by + 1, bz + 1, m, M)
+                c_0 = corner_d(rows, sf, bx, by, bz, m, M)
+                c_1 = corner_d(rows, sf, bx, by, bz + 1, m, M)
+                c_2 = corner_d(rows, sf, bx, by + 1, bz, m, M)
+                c_3 = corner_d(rows, sf, bx, by + 1, bz + 1, m, M)
+                c_4 = corner_d(rows, sf, bx + 1, by, bz, m, M)
+                c_5 = corner_d(rows, sf, bx + 1, by, bz + 1, m, M)
+                c_6 = corner_d(rows, sf, bx + 1, by + 1, bz, m, M)
+                c_7 = corner_d(rows, sf, bx + 1, by + 1, bz + 1, m, M)
 
             # The fODF at the point
-            fr = qfrac[s * Q + k]
+            fr = qfrac[k]
             gx = 1.0 - fr[0]
             gy = 1.0 - fr[1]
             gz = 1.0 - fr[2]
-            val = (gx * (gy * (gz * c0 + fr[2] * c1) + fr[1] * (gz * c2 + fr[2] * c3))
-                   + fr[0] * (gy * (gz * c4 + fr[2] * c5) + fr[1] * (gz * c6 + fr[2] * c7))) * em
+            val = (gx * (gy * (gz * c_0 + fr[2] * c_1) + fr[1] * (gz * c_2 + fr[2] * c_3))
+                   + fr[0] * (gy * (gz * c_4 + fr[2] * c_5) + fr[1] * (gz * c_6 + fr[2] * c_7))) * em
             F[m] = val
             cut = thr * wp.tile_max(F)[0]
             x = val
             if x < cut:
                 x = 0.0
             fw = x * wm
-            B[m] = fw
-            tot = wp.tile_sum(B)[0]
+            Bt[m] = fw
+            tot = wp.tile_sum(Bt)[0]
 
             if tot > 0.0:
                 f = fw / tot
                 F[m] = f
 
-                # Each state: wq f w (g . phi)
-                b = float(0.0)
-                if p >= 0 and f != 0.0:
-                    b = wq[k] * f * wp.dot(gv, phi[k])
-                B[m] = b
+                # Each state, channel by channel: wq f w (g . phi)
+                for j in range(wp.static(BC)):
+                    b = float(0.0)
+                    if p >= 0 and f != 0.0:
+                        b = wq[k] * f * wp.dot(G[j], phi[k])
+                    BCt[m, j] = b
 
                 # Each landing: its cone's, over its cone's f w
                 if l >= 0:
                     z = float(0.0)
-                    acc = float(0.0)
+                    accs = vecB()
                     for q in range(q0, q1):
                         i = int(conei[q])
-                        z += F[i]
-                        acc += B[i]
+                        cw = conew[q]
+                        z += cw * F[i]
+                        for j in range(wp.static(BC)):
+                            accs[j] = accs[j] + cw * BCt[i, j]
                     if z > 0.0:
-                        out = out + (acc / z) * phi[k]
+                        for j in range(wp.static(BC)):
+                            O[j] = O[j] + (accs[j] / z) * phi[k]
 
         if l >= 0:
-            h[l % W, s] = out
+            for j in range(wp.static(BC)):
+                c = c0 + j
+                if c < B:
+                    h[l % W, c] = LV[j] * O[j]
 
     _TURNS[key] = (fwd_fused_k, bwd_fused_k)
     return _TURNS[key]

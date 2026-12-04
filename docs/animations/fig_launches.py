@@ -12,7 +12,7 @@ def make():
     chain = P.build_chain()
     L = P.launches(chain)
     V = chain.geo.vertices
-    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(11.6, 5.6), gridspec_kw=dict(wspace=0.05))
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(11.0, 5.3), gridspec_kw=dict(wspace=0.05))
     fig.subplots_adjust(top=0.86, bottom=0.1, left=0.02, right=0.93)
     P.show_plane(ax)
     sx, sy = L.seeds[:, 0], L.seeds[:, 1]

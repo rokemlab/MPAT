@@ -39,15 +39,11 @@ def main(argv=None):
                         "solves run on the CPU")
     p.add_argument("--galerkin", action="store_true",
                    help="solve the bundles with fixed-step walkers (probabilistic tracking's: a step, then a new "
-                        "direction from the fODF within --angle), all at once and deterministically: quadratic "
-                        "densities in bins, stepped exactly (Lagrange-Galerkin; mpat.galerkin); on a GPU with "
+                        "direction from the fODF within --angle), all at once and deterministically: a quadratic "
+                        "density per voxel and direction, stepped exactly (Lagrange-Galerkin; mpat.galerkin); on a GPU with "
                         "NVIDIA Warp (--gpu DEVICE picks one); outputs in <output_dir>/mpat-galerkin (or "
                         "--out-dir); --tol (walkers left, of those launched; 1e-4 is plenty), --angle and "
                         "--colormap apply; with --viz-only / --rois-only, the figures / ROIs of a galerkin run")
-    p.add_argument("--galerkin-bins", type=int, default=1, metavar="K",
-                   help="--galerkin: K x K x K bins per voxel (1, 3, 5; default 1): finer keeps a beam's position "
-                        "to 1/K voxel, at K^3 the memory and work; K > 1 solves each bundle in whole voxels first, "
-                        "then in the bins only where that density reaches --galerkin-floor of its peak")
     p.add_argument("--galerkin-step", default="0.5", metavar="MM|Xvox",
                    help="--galerkin: step length in mm (default 0.5, as pyAFQ's step_size), or with 'vox' a "
                         "fraction of the smallest voxel side (e.g. 0.5vox, the step before mm); the log gives both; "
@@ -57,26 +53,25 @@ def main(argv=None):
                         "repulsion200, symmetric642, repulsion724)")
     p.add_argument("--galerkin-max-steps", type=int, default=5000,
                    help="--galerkin: steps per solve at most (default 5000)")
-    p.add_argument("--galerkin-floor", type=float, default=1e-3, metavar="FRAC",
-                   help="--galerkin-bins > 1: solve in bins where the whole-voxel density reaches FRAC of its "
-                        "peak (default 1e-3), grown by --galerkin-dilate voxels; walkers leaving it are lost")
-    p.add_argument("--galerkin-dilate", type=int, default=2, metavar="VOXELS",
-                   help="--galerkin-bins > 1: voxels the region of the fine solve is grown by (default 2)")
-    p.add_argument("--galerkin-interp", nargs="?", const="all", default="all", choices=("all", "wm", "off"),
-                   help="--galerkin-bins > 1: each bin's fODF, interpolated trilinearly between voxel centers: all "
-                        "(default): from every voxel, grey matter too, as DIPY's trackers; wm: from the white "
-                        "matter's voxels; off: every bin of a voxel has the voxel's fODF.  One bin per voxel: its "
-                        "fODF either way")
+    p.add_argument("--galerkin-interp", default="all", choices=("all", "wm"),
+                   help="--galerkin-points: the fODF at a point, interpolated trilinearly between voxel centers: "
+                        "all (default): from every voxel, grey matter too, as DIPY's trackers; wm: from the white "
+                        "matter's voxels")
     p.add_argument("--flowlines", "--galerkin-flowlines", dest="flowlines", nargs="?", type=int, const=100000,
-                   default=100000, metavar="N",
-                   help="per bundle, up to N streamlines (default 100000; 0: none, and no current) along its "
+                   default=None, metavar="N",
+                   help="per bundle, up to N streamlines (N default 100000) along its "
                         "current -- the net "
                         "flow of its walkers from one end to the other -- seeded evenly over the bundle (where the "
                         "fewest lines have been), each weighted so that together they reproduce its density map "
                         "(the .trk's per-streamline 'weight'): <bundle>_desc-currentlines_tractography.trk, the "
                         "current (_desc-current_dwimap) and a summary with the weights' fit (_desc-flowlines.json).  "
                         "With --galerkin, every round's, pointed from its smaller end.  Lines again from the written "
-                        "fields, any number, without solving: python -m mpat.flowlines")
+                        "fields, any number, without solving: python -m mpat.flowlines.  Default: none for MPAT's "
+                        "chain (its current is still written: see --no-current), 100000 with --galerkin (0: none, "
+                        "and no current)")
+    p.add_argument("--no-current", dest="current", action="store_false",
+                   help="MPAT's chain: do not write the bundles' currents (_desc-current_dwimap, _desc-colorflow_dwimap), "
+                        "written by default; --flowlines still makes them")
     p.add_argument("--flowlines-spacing", dest="flowline_spacing", type=float, default=None, metavar="MM",
                    help="--flowlines: about one line per MM x MM of each voxel's cross-section, then stop (fewer "
                         "than N if that is enough; default: as many as N allows)")
@@ -99,12 +94,18 @@ def main(argv=None):
                    help="--galerkin with --galerkin-points: curvature steering -- each direction's fODF tilted toward "
                         "the bend of its peak, measured from the neighbouring voxels' peaks; 1: the midpoint rule "
                         "(walkers follow arcs, not chords; a tight hairpin keeps 6%% more of its streamlines); 0: off")
+    p.add_argument("--galerkin-persistence-memory", type=float, default=0.0, metavar="VOX",
+                   help="--galerkin: walkers prefer going straight, their headings correlated over about VOX voxels "
+                        "(each turn's fODF weighted by a Gaussian in the turning angle: a worm-like chain of "
+                        "persistence length 2 VOX / sigma_f^2, sigma_f the fODF lobes' median width; a bend of radius "
+                        "R is lagged by about VOX / R radians).  Keeps lanes through junctions (FiberCup, DiSCo: about "
+                        "1) but narrows fans on real data; 0: off (default)")
     p.add_argument("--galerkin-points", type=int, default=3, metavar="N",
-                   help="--galerkin: each bin's walkers turn by the fODF interpolated at N^3 Gauss points of the bin "
-                        "(as DIPY's tracker, where each walker is) rather than one fODF per bin; N >= 3 (default 3; 0: off, "
-                        "with --galerkin-stop voxel).  "
-                        "Fine fODF detail without finer bins; the fODF at the points is computed in the turns "
-                        "(about the memory of no points), for spheres of up to 1024 directions")
+                   help="--galerkin: each voxel's walkers turn by the fODF interpolated at N^3 Gauss points of the "
+                        "voxel (as DIPY's tracker, where each walker is) rather than one fODF per voxel; N >= 3 "
+                        "(default 3; 0: off, with --galerkin-stop voxel).  More points resolve finer fODF detail "
+                        "within a voxel; the fODF at the points is computed in the turns (about the memory of no "
+                        "points), for spheres of up to 1024 directions")
     p.add_argument("--galerkin-seed-mask", default=None, metavar="NIFTI",
                    help="--galerkin: bundles from streamlines seeded in this mask (on the fODF's grid) as pyAFQ's "
                         "GPU tracker seeds them -- random seeds, one streamline per fODF peak at each, its halves "
@@ -137,8 +138,8 @@ def main(argv=None):
                         "(the walkers times their importance) are below --tol x those expected; walkers: when the "
                         "walkers left are below --tol x those launched, as every other solve")
     p.add_argument("--galerkin-prune", type=float, default=1e-9, metavar="FRAC",
-                   help="--galerkin-seed-mask: drop a bin's walkers in the forwards weighted by the partner when "
-                        "their expected arrivals are below FRAC x the solve's expected, and a bin's importance in "
+                   help="--galerkin-seed-mask: drop a state's walkers in the forwards weighted by the partner when "
+                        "their expected arrivals are below FRAC x the solve's expected, and a state's importance in "
                         "the backwards when it times the all-halves forward's visits there is below FRAC x that end "
                         "kind's arrivals (default 1e-9; 0: never).  What is dropped is tallied and logged: a bound "
                         "on the arrivals (streamlines) lost")
@@ -147,13 +148,9 @@ def main(argv=None):
                         "of the same steps (mpat.channels; the same results; the turns at points compute each "
                         "point's fODF once for several solves).  auto (default): as many as fit in the GPU's free "
                         "memory, the bundles kept to one side together on that hemisphere's white matter, the "
-                        "others on all of it.  N: at most N a batch.  0 or 1: one bundle at a time.  "
-                        "--galerkin-bins 1, launched bundles; not with --live, --movie or "
-                        "--galerkin-rounds-separately (then one at a time)")
-    p.add_argument("--galerkin-rounds-separately", action="store_true",
-                   help="--galerkin: solve each bundle's rounds (launched from each end) one after the other, a "
-                        "round's GPU memory at a time.  Default: together, as channels of one batch (the same "
-                        "results, faster) whenever 2 fit on the GPU")
+                        "others on all of it.  N: at most N a batch.  0 or 1: one bundle at a time (its rounds "
+                        "still together, as many as fit).  Launched bundles; not with --live or --movie (then one "
+                        "at a time)")
     p.add_argument("--galerkin-soft-max-len", type=float, default=0.0, metavar="MM",
                    help="--galerkin: a soft maximum streamline length (default 0: none): each bundle's walkers move "
                         "only within MM of both its start and its end ROI, where every streamline no longer than MM "
@@ -172,8 +169,12 @@ def main(argv=None):
                         "wavefront.  Never an end's probability on its own")
     p.add_argument("--ends-only", "--galerkin-ends-only", dest="ends_only", action="store_true",
                    help="drop the bundles' include ROIs (waypoints): start / end ROIs, exclusions and the "
-                        "hemisphere still apply; with --mni, the optic radiations' template "
-                        "thalamic end is then cut to its lateral-posterior-inferior eighth (the LGN's).  For "
+                        "hemisphere still apply, the hemisphere cut at a midline plane fitted to SynthSeg.  The "
+                        "anterior thalamic, inferior fronto-occipital, inferior and middle longitudinal, arcuate, "
+                        "uncinate and cingulum (cingulate, hippocampal) bundles then end in the subject's own "
+                        "SynthSeg parcels, from the White Matter Query Language's definitions, with no template "
+                        "ROI (mpat.bundles.ENDS_ONLY_RULES); with --mni, the optic radiations' template "
+                        "thalamic end is cut to its lateral-posterior-inferior eighth (the LGN's).  For "
                         "every solver, and for --rois-only")
     p.add_argument("--mni", action="store_true",
                    help="pyAFQ's template (MNI) ends throughout.  Default: the subject's own from SynthSeg -- the "
@@ -189,6 +190,9 @@ def main(argv=None):
                         "right/thomasfull_R.nii.gz, label 9) or two masks, left and right, in pyAFQ's T1's world "
                         "space.  Default: guessed from SynthSeg's thalamus, ventral diencephalon and hippocampus "
                         "(mpat.afq.lgn_guess)")
+    p.add_argument("--lgn-grow", type=float, default=None, metavar="MM",
+                   help="MPAT's chain: grow the optic radiations' LGN ends by MM (default 2; its one-voxel hops "
+                        "reach fewer of the LGN's voxels than Galerkin's walkers).  Not with --galerkin")
     p.add_argument("--no-viz", action="store_true",
                    help="skip the collage and viewer pages (written by default)")
     p.add_argument("--no-midline", nargs="+", default=(), metavar="BUNDLE",
@@ -213,6 +217,10 @@ def main(argv=None):
     p.add_argument("--no-viz-rois", dest="viz_rois", action="store_false", default=True,
                    help="viewer pages without each bundle's include (green) / exclude (red) ROIs and gates (violet)")
     p.add_argument("--flux", action="store_true", help="also write edge-flux maps per bundle (mpat.fields)")
+    p.add_argument("--quantify", action="store_true",
+                   help="also quantify each bundle (mpat.quantify): AFD, chord-weighted TDI, harmonic coordinate, "
+                        "flux coherence and branching maps, and mean length, AFD volume / area and cut flux in "
+                        "the table.  Needs the fODF's fixels and one extra whole-brain solve; off by default")
     p.add_argument("--fixels", action="store_true",
                    help="also write an MRtrix fixel directory with each bundle's expected streamlines per fixel "
                         "and its share of all traffic (mpat.fixels; one extra whole-brain solve)")
@@ -254,19 +262,19 @@ def main(argv=None):
             parse_step(a.galerkin_step)
         except ValueError as e:
             p.error(f"--galerkin-step: {e}")
-        if a.galerkin_bins < 1:
-            p.error("--galerkin-bins must be a positive integer")
         if a.galerkin_seed_count < 1:
             p.error("--galerkin-seed-count must be positive")
         if a.galerkin_stop == "interp" and not a.galerkin_points:
             p.error("--galerkin-stop interp (the default) needs --galerkin-points N (N >= 3; the default is 3); "
                     "or pass --galerkin-stop voxel")
+    if a.flowlines is None:          # the chain: the current, no lines (they take tens of seconds a bundle)
+        a.flowlines = 100000 if a.galerkin else 0
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     # pyAFQ logs this for every template ROI already on its grid: hundreds of lines a run
     logging.getLogger("AFQ").addFilter(lambda r: not str(r.msg).startswith("Resampling skipped"))
     from AFQ.api.participant import ParticipantAFQ
 
-    from .afq import run, write_rois, write_viz
+    from .afq import LGN_GROW_MM, run, write_rois, write_viz
 
     kwargs = afq_kwargs(a.afq_kwargs)
     if "bundle_info" not in kwargs:              # MPAT's bundles: pyAFQ's defaults + the HCC + the fornix
@@ -291,7 +299,8 @@ def main(argv=None):
     afq = ParticipantAFQ(a.dwi, a.bval, a.bvec, a.t1, a.output_dir, **kwargs)
     if a.rois_only:
         page = write_rois(afq, a.bundles, a.moments, mni=a.mni, no_midline=a.no_midline, out_dir=a.out_dir,
-                          fornix=not a.no_fornix_exclude, ends_only=a.ends_only, lgn=a.lgn)
+                          fornix=not a.no_fornix_exclude, ends_only=a.ends_only, lgn=a.lgn,
+                          lgn_grow_mm=0.0 if a.galerkin else (LGN_GROW_MM if a.lgn_grow is None else a.lgn_grow))
         logging.getLogger("mpat").info("ROI page: %s", page)
         return
     if a.viz_only:
@@ -301,15 +310,15 @@ def main(argv=None):
     if a.n_proc is None:
         p.error("--n-proc is required (except with --rois-only or --viz-only)")
     run(afq, a.n_proc, a.max_mem, a.bundles, a.moments, a.tol, a.angle, not a.single_odf, viz=not a.no_viz,
-        mni=a.mni, lgn=a.lgn,
+        mni=a.mni, lgn=a.lgn, lgn_grow_mm=a.lgn_grow,
         max_length=a.max_length, viz_rois=a.viz_rois, no_midline=a.no_midline,
         out_dir=a.out_dir, verbose=a.verbose,
-        fornix=not a.no_fornix_exclude, flux=a.flux, fixels=a.fixels, viz_colormap=a.colormap,
+        fornix=not a.no_fornix_exclude, flux=a.flux, quantify=a.quantify, fixels=a.fixels, viz_colormap=a.colormap,
         ptt=a.ptt, step=a.step, stop_mass=a.stop_mass, fod_thresh=a.fod_thresh,
         fod_power=a.fod_power, curv_sigma=a.curv_sigma, probe_radius=a.probe_radius,
         sift2=a.sift2, arbor=a.arbor, arbor_branches=a.arbor_branches,
         save_transitions=a.save_transitions or False,
-        live=a.live, ends_only=a.ends_only,
+        live=a.live, ends_only=a.ends_only, current=a.current,
         movie=a.movie,
         flowlines=a.flowlines, flowline_spacing=a.flowline_spacing,
         flowline_continue_floor=a.flowline_continue_floor, flowline_formats=tuple(a.flowline_formats),

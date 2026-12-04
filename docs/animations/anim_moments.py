@@ -62,7 +62,7 @@ def make():
     n_occ = LogNorm(peak * 1e-3, peak)
     cm = P.mass_cmap()
 
-    fig = plt.figure(figsize=(12.6, 6.2))
+    fig = plt.figure(figsize=(11.0, 5.4))
     gs = fig.add_gridspec(2, 2, width_ratios=[2.1, 1], hspace=0.22, wspace=0.12, top=0.88, bottom=0.1,
                           left=0.03, right=0.97)
     axs = [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[1, 0])]

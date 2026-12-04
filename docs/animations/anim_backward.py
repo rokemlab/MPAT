@@ -34,7 +34,7 @@ def make():
 
     cm = P.prob_cmap()
     norm = Normalize(0, 1)
-    fig = plt.figure(figsize=(11.6, 5.4))
+    fig = plt.figure(figsize=(11.0, 5.7))
     gs = fig.add_gridspec(1, 2, width_ratios=[1, 1], wspace=0.08, top=0.85, bottom=0.08)
     ax1, ax2 = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
     P.show_plane(ax1)

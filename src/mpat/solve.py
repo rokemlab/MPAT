@@ -77,7 +77,7 @@ def solve_series(mul, x0, mask, tol, max_iter, what, ncomp=1, verbose=False, acc
     ``accel``: False (default), True / "mr" (invariant-preserving Periodic Minimal Residual
     extrapolation), or "aitken" (scalar Aitken delta-squared extrapolation).
     ``on_step``: optional callback ``on_step(it, res, total, term)`` invoked after each iteration
-        (``term``: that iteration's term of the series, i.e. the current wavefront; numpy arrays).
+    (``term``: that iteration's term of the series, i.e. the current wavefront; numpy arrays).
     ``ops``: the arrays' operations (default: ``HostOps``).
     Returns (total, info)."""
     ops = ops or HostOps(ncomp=ncomp)
@@ -545,12 +545,13 @@ def _bundle_results(chain, plans, L, group, S, beta, starts, tol, info_b, info_f
                                                    seed_prob=float(-seed_prob[seed_prob < 0].sum())),
                     seconds=round(time.time() - p.t0, 1))
         flux26 = S_p = beta_p = None
-        if chain.ncomp == 1:
+        if chain.ncomp == 1 and (getattr(chain, "edge_flux", True) or getattr(chain, "currents", False)):
             S_p, beta_p = group.columns(S, i), group.columns(beta, i)
             f26 = np.empty((chain.t_lin.size, 26), np.float64)
-            K.stencil_flux(chain.Q_ptr, chain.Q_slot, chain.Q_w, chain.tmpl_n, chain.tmpl_b, chain.nbr_t,
-                           chain.nb, S_p, beta_p, p.signs[p.xcol], f26)
-            flux26 = np.clip(f26, 0, None).astype(np.float32)
+            if getattr(chain, "edge_flux", True):     # off (afq.run without quantify): no one reads it
+                K.stencil_flux(chain.Q_ptr, chain.Q_slot, chain.Q_w, chain.tmpl_n, chain.tmpl_b, chain.nbr_t,
+                               chain.nb, S_p, beta_p, p.signs[p.xcol], f26)
+                flux26 = np.clip(f26, 0, None).astype(np.float32)
         current = None
         if chain.ncomp == 1 and getattr(chain, "currents", False) and p.nK == 2:
             # the bundle's current (mpat.flowlines): the halves ending in the target end (the larger)

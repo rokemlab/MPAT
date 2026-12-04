@@ -41,7 +41,7 @@ def make():
     n_d = LogNorm(d_peak * 1e-3, d_peak)
     rois = P.arc_rois()
 
-    fig = plt.figure(figsize=(12.6, 5.0))
+    fig = plt.figure(figsize=(11.0, 4.4))
     gs = fig.add_gridspec(1, 3, wspace=0.06, top=0.8, bottom=0.12)
     axs = [fig.add_subplot(gs[i]) for i in range(3)]
     ims = []
@@ -53,8 +53,8 @@ def make():
         P.outline(ax, rois["end"], P.ORANGE if ax is not axs[1] else P.ORANGE, lw=1.6)
     P.label(axs[0], (0.5, 1.0), "start ROI", color=P.AQUA, fontsize=9)
     P.label(axs[0], (29, 1.0), "end ROI", color=P.ORANGE, fontsize=9)
-    axs[0].set_title("forward: occupancy S\n(partner half ended in the start ROI)", fontsize=11)
-    axs[1].set_title("backward: completion β\n(P(ends in the end ROI), best heading)", fontsize=11)
+    axs[0].set_title("forward: occupancy S\n(partner half ended\nin the start ROI)", fontsize=11)
+    axs[1].set_title("backward: completion β\n(P(ends in the end ROI),\nbest heading)", fontsize=11)
     t3 = axs[2].set_title("", fontsize=11)
     for ax, x in zip(axs[:2], (0.355, 0.645)):
         fig.text(x, 0.47, "×" if ax is axs[0] else "=", fontsize=26, ha="center", va="center",
@@ -77,11 +77,11 @@ def make():
             ims[1].set_data(cmask(P.per_voxel(chain, B_t[k][:, 0], "max"), n_b))
             ims[2].set_data(cmask(prod(S_t[k], B_t[k]), n_d))
             title.set_text(f"{k} steps of each pass: visits that will complete the bundle")
-            t3.set_text("S·β per state, summed per voxel\n(this half's share of the bundle)")
+            t3.set_text("S·β per state,\nsummed per voxel (this half's\nshare of the bundle)")
         else:
             a = v
             ims[2].set_data(cmask((1 - a) * final1 + a * final, n_d))
             title.set_text("Add the mirror image (this half ends in the start ROI): the bundle density")
-            t3.set_text("bundle density\n(both halves, plus the seed step)")
+            t3.set_text("bundle density\n(both halves,\nplus the seed step)")
 
     return dict(fig=fig, update=update, frames=len(frames), fps=12, poster=len(frames) - 1)

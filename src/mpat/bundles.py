@@ -37,6 +37,26 @@ Rules (``RULE_DEFAULTS`` hold for every bundle that does not set them):
     lgn                "start" / "end": that ROI is the subject's lateral geniculate nucleus on the
                        bundle's side (mpat.afq.lgn_rois: SynthSeg's thalamus and its neighbours, or
                        masks given, e.g. HIPS-THOMAS's)
+    start_front        (labels, anchors): start / end ROIs get these SynthSeg labels' voxels that lie in
+    end_front          front of the anchor labels' frontmost voxel (WMQL's "temporal and
+                       anterior_of(amygdala)"; the axis from SynthSeg: mpat.ends)
+    exclude_synthseg   extra exclusions: these SynthSeg labels and, for cortical parcels, the white
+                       matter within 5 mm under them (mpat.ends; WMQL's "not in")
+    exclude_posterior_of  exclude what lies behind these SynthSeg labels' backmost voxel
+    exclude_lateral_of    exclude what lies farther from the midline than these SynthSeg labels
+    exclude_medial_of     exclude what lies nearer the midline than these SynthSeg labels' lateral edge
+    exclude_between    [(a, b), ...]: exclude what lies between SynthSeg labels a and b (mpat.ends;
+                       capsule(side): the extreme / external capsule, putamen to insula)
+    include_coronal    (a, b, at): an include ROI (a gate): what lies between SynthSeg labels a and
+                       b, on a coronal sheet through the ``at`` labels' centroid (mpat.ends)
+    hemisphere         True: kept to its hemisphere even if its entry says nothing of cross_midline
+
+``ENDS_ONLY_RULES`` -- with ``--ends-only``, the bundles that have them are defined by the subject's
+SynthSeg labels alone, from the White Matter Query Language's FreeSurfer definitions (Wassermann
+et al. 2016, Brain Struct Funct; tract_querier's freesurfer_queries_bsf2016.qry and
+freesurfer_queries.qry): their endpoint regions, pyAFQ's waypoints, exclusions and MNI boxes
+left out, the midline a plane fitted to SynthSeg (mpat.ends), nothing registered.  The other
+bundles keep their ends and lose their waypoints, as before.
 
 A cross_midline=False bundle is kept to its hemisphere strictly: the other side of world x = 0
 is excluded (images must be oriented so that the midline is x = 0).
@@ -67,7 +87,10 @@ FORNIX_BODY_MNI = dict(x=(-4.0, 4.0), y=(-16.0, -14.0), z=(8.0, 22.0))
 RULE_DEFAULTS = dict(exclude_mni_boxes=(), include_mni_boxes=(), start_synthseg=None,
                      end_synthseg=None, start_mask=None, end_mask=None, synthseg_tol_mm=None,
                      thalamus="synthseg", lgn=None, drop_include=False,
-                     drop_exclude=False, subtract=(), behind_others=(), keep_include=None)
+                     drop_exclude=False, subtract=(), behind_others=(), keep_include=None,
+                     start_front=None, end_front=None, exclude_synthseg=(),
+                     exclude_posterior_of=None, exclude_lateral_of=None, exclude_medial_of=None,
+                     exclude_between=(), include_coronal=None, hemisphere=False)
 
 # SynthSeg's (Desikan-Killiany) temporal lobe, as FreeSurfer's lobes group it
 SYNTHSEG_TEMPORAL = ("SUPERIORTEMPORAL", "MIDDLETEMPORAL", "INFERIORTEMPORAL", "TRANSVERSETEMPORAL", "BANKSSTS",
@@ -127,10 +150,91 @@ SYNTHSEG_RULES = {
 # the bundles whose SynthSeg ends pyAFQ's own recognition gets too (mpat.afq.synthseg_ends_for_pyafq)
 PYAFQ_SYNTHSEG_ENDS = tuple(n for n in SYNTHSEG_RULES if "Corticospinal" in n or "Optic Radiation" in n)
 
+# Desikan-Killiany groups as WMQL's FreeSurfer queries have them
+DK_OCCIPITAL = ("LINGUAL", "PERICALCARINE", "CUNEUS", "LATERALOCCIPITAL")
+DK_PARIETAL = ("POSTCENTRAL", "PRECUNEUS", "SUPRAMARGINAL", "SUPERIORPARIETAL", "INFERIORPARIETAL")
+DK_CINGULATE = ("CAUDALANTERIORCINGULATE", "ISTHMUSCINGULATE", "POSTERIORCINGULATE", "ROSTRALANTERIORCINGULATE")
+DK_IFG = ("PARSOPERCULARIS", "PARSTRIANGULARIS", "PARSORBITALIS")
+DK_MFG = ("ROSTRALMIDDLEFRONTAL", "CAUDALMIDDLEFRONTAL")
+DK_OFC = ("LATERALORBITOFRONTAL", "MEDIALORBITOFRONTAL")
+# WMQL's prefrontal (thalamo_prefrontal), with the medial orbitofrontal cortex added
+DK_PREFRONTAL = ("PARSTRIANGULARIS", "PARSORBITALIS", "SUPERIORFRONTAL", "ROSTRALMIDDLEFRONTAL", "FRONTALPOLE",
+                 "LATERALORBITOFRONTAL", "MEDIALORBITOFRONTAL")
 
-def rules(bd, name, mni=False):
+
+def capsule(side):
+    """The extreme / external capsule on ``side`` ("Left" / "Right"): what lies between the
+    putamen and the insular cortex (an exclude_between pair)."""
+    s, h = {"Left": ("LEFT", "LH"), "Right": ("RIGHT", "RH")}[side]
+    return [f"{s}_PUTAMEN"], [f"CTX_{h}_INSULA"]
+
+
+def _ends_only_rules():
+    """ENDS_ONLY_RULES: each bundle's two ends as SynthSeg labels, nothing else of pyAFQ's (the
+    corticospinal tracts and optic radiations keep their SYNTHSEG_RULES)."""
+    off = dict(start_mask=None, end_mask=None, lgn=None, synthseg_tol_mm=0.0, drop_include=True, drop_exclude=True,
+               exclude_mni_boxes=(), include_mni_boxes=(), keep_include=None, behind_others=(), subtract=(),
+               start_front=None, end_front=None, exclude_synthseg=(), exclude_posterior_of=None,
+               exclude_lateral_of=None, exclude_medial_of=None, exclude_between=(), include_coronal=None,
+               hemisphere=True)
+    out = {}
+    for side, h, s in (("Left", "LH", "LEFT"), ("Right", "RH", "RIGHT")):
+        dk = lambda *groups: [f"CTX_{h}_{p}" for g in groups for p in g]   # noqa: E731
+        rule = lambda **kw: {**off, **kw}                                  # noqa: E731
+        # nothing below or behind the thalamus: the brainstem, ventral diencephalon and cerebellum, and
+        # what lies behind the thalamus's back; nor the extreme / external capsule
+        out[f"{side} Anterior Thalamic"] = rule(start_synthseg=[f"{s}_THALAMUS"], end_synthseg=dk(DK_PREFRONTAL),
+                                                exclude_synthseg=["BRAIN_STEM", f"{s}_VENTRAL_DC",
+                                                                  f"{s}_CEREBELLUM_CORTEX",
+                                                                  f"{s}_CEREBELLUM_WHITE_MATTER"],
+                                                exclude_posterior_of=[f"{s}_THALAMUS"],
+                                                exclude_between=[capsule(side)])   # off the uncinate / IFOF
+        # frontal to occipital or parietal, through the extreme / external capsule: a gate on a coronal
+        # sheet through the putamen whose hole is what lies between the putamen and the insula
+        # (Martino 2011, Sarubbo 2013); without it, frontal-parietal ends would take the SLF
+        out[f"{side} Inferior Fronto-occipital"] = rule(
+            start_synthseg=dk(DK_OFC, DK_IFG),
+            end_synthseg=dk(DK_OCCIPITAL, ("SUPERIORPARIETAL", "INFERIORPARIETAL", "SUPRAMARGINAL", "PRECUNEUS")),
+            include_coronal=(*capsule(side), [f"{s}_PUTAMEN"]))
+        out[f"{side} Inferior Longitudinal"] = rule(start_front=(dk(SYNTHSEG_TEMPORAL), [f"{s}_HIPPOCAMPUS"]),
+                                                    end_synthseg=dk(DK_OCCIPITAL))
+        # WMQL's dLF ("middle longitudinal fascicle")
+        out[f"{side} Middle Longitudinal"] = rule(start_synthseg=dk(("SUPERIORTEMPORAL",)),
+                                                  start_front=(dk(SYNTHSEG_TEMPORAL), [f"{s}_AMYGDALA"]),
+                                                  end_synthseg=dk(("SUPRAMARGINAL", "INFERIORPARIETAL",
+                                                                   "SUPERIORPARIETAL", "PRECUNEUS")))
+        # WMQL's AF "not in insula", as the extreme / external capsule (the uncinate's way) excluded;
+        # and kept lateral of the caudate's lateral edge, off the cingulum
+        out[f"{side} Arcuate"] = rule(start_synthseg=dk(DK_IFG, DK_MFG, ("PRECENTRAL",)),
+                                      end_synthseg=dk(SYNTHSEG_TEMPORAL), exclude_between=[capsule(side)],
+                                      exclude_medial_of=[f"{s}_CAUDATE"])
+        # WMQL's UF, but its insula waypoint: MPAT's include ROIs are gates, walls across the bundle,
+        # and the uncinate runs along the extreme capsule, not across it
+        out[f"{side} Uncinate"] = rule(start_synthseg=dk(DK_IFG, DK_MFG, DK_OFC),
+                                       end_front=(dk(SYNTHSEG_TEMPORAL), [f"{s}_AMYGDALA"]),
+                                       exclude_synthseg=dk(DK_OCCIPITAL, DK_PARIETAL, DK_CINGULATE),
+                                       exclude_posterior_of=[f"{s}_PUTAMEN"])
+        # WMQL's cingulum (CB) split as pyAFQ splits it.  The cingulate one kept medial of the caudate
+        # (WMQL's lateral_of; not the lateral ventricle, whose temporal horn reaches far out), off the
+        # lateral longitudinal tracts; the hippocampal one never behind the isthmus (no occipital loops)
+        out[f"{side} Cingulum Cingulate"] = rule(
+            start_synthseg=dk(("ROSTRALANTERIORCINGULATE", "CAUDALANTERIORCINGULATE", "SUPERIORFRONTAL",
+                               "MEDIALORBITOFRONTAL")),
+            end_synthseg=dk(("POSTERIORCINGULATE", "ISTHMUSCINGULATE", "PRECUNEUS")),
+            exclude_lateral_of=[f"{s}_CAUDATE"])
+        out[f"{side} Cingulum Hippocampus"] = rule(start_synthseg=dk(("ISTHMUSCINGULATE", "POSTERIORCINGULATE")),
+                                                   end_synthseg=dk(("PARAHIPPOCAMPAL", "ENTORHINAL")),
+                                                   exclude_posterior_of=dk(("ISTHMUSCINGULATE",)))
+    return out
+
+
+ENDS_ONLY_RULES = _ends_only_rules()
+
+
+def rules(bd, name, mni=False, ends_only=False):
     """The MPAT rules of bundle ``name`` in ``bd``: RULE_DEFAULTS, then MPAT_RULES, then (unless
-    ``mni``: pyAFQ's template ends) SYNTHSEG_RULES, then the entry's own "mpat" sub-dictionary."""
+    ``mni``: pyAFQ's template ends) SYNTHSEG_RULES, then the entry's own "mpat" sub-dictionary,
+    then (``ends_only``) ENDS_ONLY_RULES."""
     out = dict(RULE_DEFAULTS)
     out.update(MPAT_RULES.get(name, {}))
     if not mni:
@@ -140,6 +244,8 @@ def rules(bd, name, mni=False):
     except (KeyError, AttributeError):
         own = {}
     out.update(own)
+    if ends_only:
+        out.update(ENDS_ONLY_RULES.get(name, {}))
     return out
 
 

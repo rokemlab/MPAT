@@ -10,7 +10,7 @@ def make():
     from mpat.geometry import OFFSETS, build_geometry
 
     d = P.tissue()
-    fig = plt.figure(figsize=(12, 5.4))
+    fig = plt.figure(figsize=(11.0, 5.0))
     ax = fig.add_axes([0.0, 0.02, 0.5, 0.86])
     P.show_plane(ax)
     for (i, j), fib in P.fibre_field().items():

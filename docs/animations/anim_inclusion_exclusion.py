@@ -29,7 +29,7 @@ def make():
     n_sum = SymLogNorm(linthresh=final.max() * 1e-2, vmin=-M, vmax=M, base=10)
     cm, cd = P.mass_cmap(), P.div_cmap()
 
-    fig = plt.figure(figsize=(12.4, 6.0))
+    fig = plt.figure(figsize=(11.0, 5.3))
     gs = fig.add_gridspec(2, 4, width_ratios=[1, 1, 1.15, 1.15], wspace=0.05, hspace=0.25,
                           top=0.86, bottom=0.04, left=0.02, right=0.95)
     small = [fig.add_subplot(gs[i // 2, i % 2]) for i in range(4)]

@@ -30,7 +30,7 @@ def make():
     odf = np.maximum(sh @ _sh_basis(circ, sh.size), 0)
     odf /= odf.max()
 
-    fig = plt.figure(figsize=(12, 4.8))
+    fig = plt.figure(figsize=(11.0, 4.4))
     gs = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1], wspace=0.12, top=0.84, bottom=0.12)
     a_odf = fig.add_subplot(gs[0])
     a_odf.set_aspect("equal")
@@ -70,7 +70,7 @@ def make():
         a = FancyArrowPatch((0, 0), (0.4, 0), arrowstyle="-|>", mutation_scale=16, color=P.ORANGE, lw=2.5)
         ax.add_patch(a)
         dtx = ax.text(0, -1.68, "", ha="center", fontsize=10, color=P.INK2)
-        ax.set_title(name + (": weight hops by the next voxel's fODF" if name == "doubleODF"
+        ax.set_title(name + (":\nweight hops by the next voxel's fODF" if name == "doubleODF"
                              else ": first-order hops"), fontsize=11)
         grids[name] = (cells, texts, a, dtx)
     sm = plt.cm.ScalarMappable(norm, cm)

@@ -86,3 +86,7 @@ Thumbs.db
 
 # MPAT run outputs, if you run it inside the repo
 *_desc-chain_cache.npz
+
+# outputs of scripts/bundle_ends.py
+scripts/bundle_ends.json
+scripts/bundle_ends.csv

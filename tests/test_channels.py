@@ -1,5 +1,5 @@
 """Many Galerkin solves at once on one model (mpat.channels): every bundle, and every pair of a
-connectome, the same as solved on its own (up to the order floating-point sums are taken in)."""
+connectome, the same as solved a channel at a time (up to the order floating-point sums are taken in)."""
 import numpy as np
 import pytest
 from test_galerkin import CFG, DEV, _tube
@@ -47,8 +47,9 @@ def _specs(wm, spec):
 def _one_by_one(model, specs):
     ref, flows = [], {}
     for s in specs:
-        ref.append(model.bundle(s))
+        ref.append(model.bundle(s, max_batch=1))       # a round at a time: batches of one channel
         flows[s["name"]] = model.flow
+        assert all(v["forward"]["batched"] == 1 == v["backward"]["batched"] for v in ref[-1].info["solves"])
     return ref, flows
 
 
@@ -88,7 +89,7 @@ def test_slabs(monkeypatch):
     monkeypatch.setattr(galerkin, "SLABS", 1)
     one = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV)
     assert one.NS == 1 and one.W == one.Lt
-    ref = [one.bundle(s) for s in specs]
+    ref = [one.bundle(s, max_batch=1) for s in specs]
     monkeypatch.setattr(galerkin, "SLABS", 16)
     m = Galerkin(sh, (2.0, 2.0, 2.0), wm, absorb, cfg, device=DEV)
     assert m.NS > 3 and m.W < 0.5 * m.Lt
@@ -163,10 +164,6 @@ def test_run_batch(tmp_path, monkeypatch):
     one = galerkin.run(afq, out_dir=str(tmp_path / "one"), batch=1, **kw)
     auto = galerkin.run(afq, out_dir=str(tmp_path / "auto"), **kw)
     bat = galerkin.run(afq, out_dir=str(tmp_path / "bat"), batch=2, **kw)
-    sep = galerkin.run(afq, out_dir=str(tmp_path / "sep"), rounds_together=False, **kw)   # a round at a time
-    for name, r in sep.items():
-        assert "batched_with" not in r.info
-        _close(r.density, one[name].density, f"{name} density, rounds apart")
     assert list(bat) == list(one) == list(auto) and len(one) >= 2
     for got in (auto, bat):
         for name, r in one.items():
@@ -180,17 +177,17 @@ def test_run_batch(tmp_path, monkeypatch):
 
 
 def test_bundles_rounds_together(monkeypatch):
-    """One bundle at a time (Bundles), its rounds together as channels (the default) as one after
-    the other: two ends (2 rounds), an include ROI's bundle (4), an exclusion's (its own model),
-    one end's; and one after the other when only one fits."""
+    """One bundle at a time (Bundles): its rounds together as channels, as many as fit -- two ends
+    (2 rounds), an include ROI's bundle (4), an exclusion's (its own model), one end's -- as one
+    round after the other when only one fits on the device."""
     from mpat.galerkin import Bundles
 
     sh, wm, absorb, spec = _tube()
     specs = _specs(wm, spec)
 
-    def solve(together):
+    def solve():
         b = Bundles(sh, (2.0, 2.0, 2.0), wm, absorb, CFG, device=DEV)
-        b.flowlines, b.rounds_together = True, together
+        b.flowlines = True
         out, flows = [], {}
         for s in specs:
             out.append(b.bundle(s))
@@ -198,16 +195,16 @@ def test_bundles_rounds_together(monkeypatch):
         b.release()
         return out, flows
 
-    ref, rflows = solve(False)
-    got, gflows = solve(True)
-    holder = type("M", (), {"flows": gflows})
-    _same_bundles(ref, rflows, got, holder)
-    assert all("batched_with" not in r.info for r in ref)
-    assert all("batched_with" in g.info for g in got)                               # solved as channels
-    monkeypatch.setattr(channels, "max_channels", lambda *a, **k: 1)                # room for one round only
-    low, lflows = solve(True)
-    assert all("batched_with" not in r.info for r in low)
-    _same_bundles(ref, rflows, low, type("M", (), {"flows": lflows}))
+    def batched(res):
+        return {v["forward"]["batched"] for r in res for v in r.info["solves"]}
+
+    got, gflows = solve()
+    assert batched(got) == {2, 4}                                                   # solved as channels
+    monkeypatch.setattr(channels, "budget",                                         # room for one round only
+                        lambda m: channels.channel_bytes(m) + channels.density_bytes(m))
+    ref, rflows = solve()
+    assert batched(ref) == {1}
+    _same_bundles(ref, rflows, got, type("M", (), {"flows": gflows}))
 
 
 def test_batch_groups():
@@ -246,7 +243,7 @@ def test_batch_groups():
     assert len(back["include"]) == 1 and np.array_equal(back["include"][0], slab)
     got, holder = {}, type("M", (), {"flows": {}})
     for g in groups:
-        gm = b._model(b.coarse, g["region"])
+        gm = b._model(b.cfg, g["region"])
         gm.flowlines = True
         items = [galerkin._unpack_spec(sp) for sp, _ in g["items"]]
         plan = channels.plan_groups(gm, [len(channels._plan(gm, s)["rounds"]) for s in items], max_bundles=2)

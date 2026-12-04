@@ -21,7 +21,7 @@ def make():
     ijk = np.array([(i, j, P.Z) for i, j in win])
     tidx = chain.tindex[chain.lin(ijk)]
 
-    fig, axs = plt.subplots(1, 3, figsize=(13.2, 5.0), gridspec_kw=dict(wspace=0.04))
+    fig, axs = plt.subplots(1, 3, figsize=(11.0, 4.2), gridspec_kw=dict(wspace=0.04))
     fig.subplots_adjust(top=0.84, bottom=0.03, left=0.01, right=0.99)
 
     def glyphs(ax, coef, color, scale):

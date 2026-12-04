@@ -1,5 +1,7 @@
 """Galerkin's point cloud: the 27 Gauss points of a voxel, and the fODF a bin's walkers turn by,
 one per voxel (left) or interpolated at each point (right), on the noisy bend."""
+import textwrap
+
 import numpy as np
 
 import galerkin_phantom as G
@@ -46,7 +48,7 @@ def make():
     u, _ = gauss_points(3)
     lay = u[np.isclose(u[:, 2], 0.5)][:, :2]          # the 3 x 3 points of the middle layer (unit voxel)
 
-    fig = plt.figure(figsize=(13.2, 5.0))
+    fig = plt.figure(figsize=(11.0, 4.8))
     # (a) one voxel's 27 points, and the 8 voxel centres one of them is interpolated from
     a3 = fig.add_axes([0.0, 0.04, 0.27, 0.78], projection="3d")
     for e in ([0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3], [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]):
@@ -64,10 +66,10 @@ def make():
     a3.set_axis_off()
     a3.view_init(elev=20, azim=-58)
     fig.text(0.01, 0.95, "a  A voxel's 27 Gauss points", fontsize=13)
-    fig.text(0.01, 0.87, "orange: the points (3 per side); blue: the 8 voxel\ncentres the "
-             "outlined point's fODF is interpolated\nfrom (trilinear, as DIPY's tracker): its own "
-             "voxel's\n(inside the cube) and 7 neighbours'", fontsize=9.5,
-             color=P.INK2, va="top")
+    fig.text(0.01, 0.87, textwrap.fill(
+        "orange: the points (3 per side); blue: the 8 voxel centres the outlined point's fODF is interpolated from "
+        "(trilinear, as DIPY's tracker): its own voxel's (inside the cube) and 7 neighbours'", 40), fontsize=9.5,
+        color=P.INK2, va="top")
 
     bg = G.background(ph)[sx, sy]
     for n, (title, pos) in enumerate((("b  One fODF per voxel (points off)", None),
@@ -96,7 +98,7 @@ def make():
         ax.set_aspect("equal")
         ax.set_axis_off()
         fig.text(0.29 + 0.355 * n, 0.95, title, fontsize=13)
-    fig.text(0.29, 0.875, "Part of the noisy bend's middle layer, 2 mm voxels (grid).  Glyphs: each fODF "
-             "projected onto the plane, scaled to its own peak.\nDashed: the bend's centre line.", fontsize=9.5,
+    fig.text(0.29, 0.875, "Part of the noisy bend's middle layer, 2 mm voxels (grid).\nGlyphs: each fODF "
+             "projected onto the plane, scaled to its own peak.  Dashed: the bend's centre line.", fontsize=9.5,
              color=P.INK2, va="top")
     return fig

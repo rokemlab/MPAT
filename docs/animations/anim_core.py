@@ -62,7 +62,7 @@ def make():
     img = dens[..., P.Z]
     peak = img.max()
     norm = LogNorm(peak * 1e-3, peak)
-    fig = plt.figure(figsize=(11.6, 5.6))
+    fig = plt.figure(figsize=(11.0, 5.3))
     gs = fig.add_gridspec(1, 2, width_ratios=[1, 1], wspace=0.06, top=0.86, bottom=0.03)
     ax, ax2 = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
     P.show_plane(ax)

@@ -202,7 +202,8 @@ def behind_others(include, i, affine):
 
 
 def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_midline=(), fornix=True,
-                      hypo_file=None, parc_file=None, ends_only=False, mni=False, lgn=None):
+                      hypo_file=None, parc_file=None, ends_only=False, mni=False, lgn=None,
+                      lgn_grow_mm=0.0):
     """MPAT bundle specs from pyAFQ's bundle dictionary and MPAT's rules (mpat.bundles): include /
     exclude ROIs (sealed), start / end ROIs grown by pyAFQ's ``dist_to_atlas``, and the other
     hemisphere excluded for bundles that may not cross the midline.  Other pyAFQ criteria
@@ -220,12 +221,16 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
     hypo_file   where SynthSeg with the hypothalamus is kept, when a bundle's SynthSeg ROIs use
                 the hypothalamus (the fornix) and pyAFQ's SynthSeg lacks it (_synthseg_on_grid)
     ends_only   drop the include ROIs (waypoints): start / end ROIs, exclusions and the hemisphere
-                define the bundle; an optic radiation's thalamic end (the template's, with mni) is
+                define the bundle; bundles with ENDS_ONLY_RULES (mpat.bundles) take their ends and
+                exclusions from the subject's SynthSeg alone (WMQL's), with no template ROI warped;
+                the hemisphere is cut at SynthSeg's midline plane (mpat.ends), not world x = 0.
+                An optic radiation's thalamic end (the template's, with mni) is
                 then cut to its lateral-posterior-inferior eighth, the LGN's (lgn_end), since no
                 waypoints keep out the pulvinar's occipital fibres
     mni         pyAFQ's template ends where MPAT would use SynthSeg's (mpat.bundles.SYNTHSEG_RULES)
     lgn         the LGN ends (rule lgn): a HIPS-THOMAS folder or (left, right) masks; default
                 SynthSeg's guess (lgn_rois)
+    lgn_grow_mm the LGN ends grown by this much (mm): MPAT's chain, LGN_GROW_MM; Galerkin, 0
     thalamus    {"left": mask, "right": mask} on ``ref_img``'s grid (SynthSeg's): a start / end
                 ROI that is the template's thalamus -- at least half of it within ``dist_to_atlas``
                 of a thalamus, or its centre inside one -- is replaced by the subject's thalamus
@@ -234,7 +239,7 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
                 would make most real endings invalid."""
     from scipy.ndimage import distance_transform_edt
 
-    from .bundles import FORNIX_BOX_MNI, rules, synthseg_values
+    from .bundles import ENDS_ONLY_RULES, FORNIX_BOX_MNI, rules, synthseg_values
 
     bd, mapping = afq.export("bundle_dict"), afq.export("mapping")
     dist = afq.export("segmentation_params").get("dist_to_atlas", 4)
@@ -252,11 +257,22 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
         return boxes[key]
 
     order = list(names or list(bd))
-    rois_of = _warps_ahead(bd, order, mapping, ref_img)
+    own_ends = {n for n in order if ends_only and n in ENDS_ONLY_RULES}     # nothing of the template's
+    rois_of = _warps_ahead(bd, [n for n in order if n not in own_ends], mapping, ref_img)
     lgns = None
+    frames = []
+
+    def frame():          # the subject's midline, A-P axis and white-matter parcels (ends_only)
+        if not frames:
+            from .ends import SynthSegFrame
+
+            frames.append(SynthSegFrame(_synthseg_on_grid(afq, ref_img, list(CORTEX_PARCELS), hypo_file=hypo_file,
+                                                          parc_file=parc_file), ref_img.affine))
+        return frames[0]
+
     for name in order:
-        r = rules(bd, name, mni=mni)
-        rois = rois_of(name)
+        r = rules(bd, name, mni=mni, ends_only=ends_only)
+        rois = {} if name in own_ends else rois_of(name)
         arr = lambda img: _on_grid(img, ref_img, order=0) > 0  # noqa: E731
         spec = dict(name=name, include=[seal_26(arr(m)) for m in rois.get("include", [])])
         spec["include"] += [box(b) for b in r["include_mni_boxes"]]
@@ -283,7 +299,6 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
         if r["drop_exclude"] and rois.get("exclude"):
             log.info("%s: its %d exclude ROI(s) dropped (drop_exclude)", name, len(rois["exclude"]))
         exc += [box(b) for b in r["exclude_mni_boxes"] if fornix or dict(b) != FORNIX_BOX_MNI]
-        spec["exclude_rois"] = np.any(exc, axis=0) if exc else None      # without the hemisphere (for display)
         for k in ("start", "end"):
             labels = r[f"{k}_synthseg"]
             if r["lgn"] == k:                                       # the subject's LGN on its side
@@ -301,12 +316,17 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
                 if not roi.any():
                     log.warning("%s %s: its mask is empty on this grid", name, k)
                 log.info("%s %s: %s (%d voxels)", name, k, labels[0], int(roi.sum()))
-            elif labels:
-                values = synthseg_values(labels)
+            elif labels or r[f"{k}_front"]:
+                front = r[f"{k}_front"]
+                values = synthseg_values(list(labels or []) + (list(front[0]) if front else []))
                 if seg is None or not _extras(values) <= seg_has:
                     seg = _synthseg_on_grid(afq, ref_img, values, hypo_file=hypo_file, parc_file=parc_file)
                     seg_has = _extras(np.unique(seg))
-                roi = np.isin(seg, values)
+                roi = np.isin(seg, synthseg_values(labels)) if labels else np.zeros(seg.shape, bool)
+                if front:                  # WMQL's "these and anterior_of(those)"
+                    roi |= np.isin(seg, synthseg_values(front[0])) & frame().anterior_of(front[1])
+                    labels = list(labels or []) + [f"[{', '.join(map(str, front[0]))} in front of "
+                                                   f"{', '.join(map(str, front[1]))}]"]
                 if not roi.any():
                     log.warning("%s %s: SynthSeg labels %s are empty on this grid", name, k, labels)
                 log.info("%s %s: SynthSeg %s (%d voxels)", name, k, ", ".join(map(str, labels)), int(roi.sum()))
@@ -316,13 +336,48 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
                     roi = _subject_thalamus(name, k, roi, thalamus, x, tol)
             else:
                 continue
+            if r["lgn"] == k and lgn_grow_mm > 0:              # the LGN grown (MPAT's chain)
+                zooms = np.sqrt((np.asarray(ref_img.affine)[:3, :3] ** 2).sum(0))
+                grown = distance_transform_edt(~roi, sampling=zooms) <= lgn_grow_mm
+                log.info("%s %s: the LGN grown by %.1f mm: %d voxels (was %d)", name, k, lgn_grow_mm,
+                         int(grown.sum()), int(roi.sum()))
+                spec[k] = grown
+                continue
             k_tol = tol
             if labels and r["synthseg_tol_mm"] is not None:            # SynthSeg ends: their own growth
                 k_tol = int(r["synthseg_tol_mm"] / np.mean(np.diag(np.linalg.cholesky(R.T @ R))))
             spec[k] = roi if k_tol <= 0 else distance_transform_edt(~roi) - 0.5 <= k_tol   # pyAFQ's endpoint test
-        if bd[name].get("cross_midline") is False and name in no_midline:
+        if r["exclude_synthseg"]:           # WMQL's "not in": the labels and the white matter under them
+            m = frame().region(r["exclude_synthseg"])
+            exc.append(m)
+            log.info("%s: %s and the white matter within 5 mm under them excluded (%d voxels)", name,
+                     ", ".join(r["exclude_synthseg"]), int(m.sum()))
+        if r["exclude_posterior_of"]:
+            m = frame().posterior_of(r["exclude_posterior_of"])
+            exc.append(m)
+            log.info("%s: behind %s excluded (%d voxels)", name, ", ".join(r["exclude_posterior_of"]), int(m.sum()))
+        for pa, pb in r["exclude_between"]:
+            m = frame().between(pa, pb)
+            exc.append(m)
+            log.info("%s: between %s and %s excluded (%d voxels)", name, ", ".join(pa), ", ".join(pb), int(m.sum()))
+        if r["exclude_medial_of"]:
+            m = frame().medial_of(r["exclude_medial_of"])
+            exc.append(m)
+            log.info("%s: medial of %s's lateral edge excluded (%d voxels)", name, ", ".join(r["exclude_medial_of"]),
+                     int(m.sum()))
+        if r["exclude_lateral_of"]:
+            m = frame().lateral_of(r["exclude_lateral_of"])
+            exc.append(m)
+            log.info("%s: lateral of %s excluded (%d voxels)", name, ", ".join(r["exclude_lateral_of"]), int(m.sum()))
+        spec["exclude_rois"] = np.any(exc, axis=0) if exc else None      # without the hemisphere (for display)
+        one_side = bd[name].get("cross_midline") is False or r["hemisphere"]
+        if one_side and name in no_midline:
             log.info("%s: no midline exclusion (no_midline)", name)
-        elif bd[name].get("cross_midline") is False:
+        elif one_side and ends_only:     # the midline from SynthSeg: no ACPC alignment needed
+            left = _is_left(name, spec, x)
+            exc.append(frame().other_hemisphere(left))
+            log.info("%s: kept to the %s hemisphere (SynthSeg's midline plane)", name, "left" if left else "right")
+        elif one_side:
             left = _is_left(name, spec, x)
             exc.append(x > 0 if left else x < 0)
             log.info("%s: kept to the %s hemisphere (world x %s 0)", name, "left" if left else "right",
@@ -334,15 +389,28 @@ def bundle_specs_iter(afq, ref_img, transient, names=None, thalamus=None, no_mid
                 spec["include"] = []
             if not r["lgn"]:
                 spec = lgn_end(spec, thalamus, ref_img.affine)
+        if r["include_coronal"]:                 # a gate from SynthSeg labels (mpat.ends)
+            pa, pb, at = r["include_coronal"]
+            f = frame()
+            hole = f.coronal_plane(at) & f.between(pa, pb)
+            if spec["exclude"] is not None:
+                hole &= ~spec["exclude"]
+            if hole.any():
+                spec["include"] = spec["include"] + [hole]
+                log.info("%s: include ROI from SynthSeg: between %s and %s, on the coronal sheet through %s "
+                         "(%d voxels)", name, ", ".join(pa), ", ".join(pb), ", ".join(at), int(hole.sum()))
+            else:
+                log.warning("%s: its SynthSeg include ROI is empty on this grid; left out", name)
         for k in ("start", "end"):              # the subject's ends under template exclusions: say so
-            own = r["lgn"] == k or r[f"{k}_synthseg"] or r[f"{k}_mask"] is not None
+            own = r["lgn"] == k or r[f"{k}_synthseg"] or r[f"{k}_front"] or r[f"{k}_mask"] is not None
             if own and spec.get(k) is not None and spec["exclude_rois"] is not None:
                 lost = int((spec[k] & spec["exclude_rois"]).sum())
                 if lost:
                     log.warning("%s: its exclusion ROIs cover %d of the %d voxels of its %s ROI (%s): those are "
                                 "not ends", name, lost, int(spec[k].sum()), k,
                                 "the LGN" if r["lgn"] == k else "its mask" if r[f"{k}_mask"] is not None
-                                else ", ".join(map(str, r[f"{k}_synthseg"])))
+                                else ", ".join(map(str, (r[f"{k}_synthseg"] or []) +
+                                                    list((r[f"{k}_front"] or [[]])[0]))))
         yield spec
 
 
@@ -391,6 +459,7 @@ def lgn_end(spec, thalamus, affine):
 
 
 HYPOTHALAMUS = (102, 103)     # SynthSegLabels.LEFT_ / RIGHT_HYPOTHALAMUS
+LGN_GROW_MM = 2.0             # MPAT's chain grows the optic radiations' LGN ends by this much (Galerkin: not)
 
 # The lateral geniculate nucleus from SynthSeg's labels (lgn_guess): in a frame of the subject's
 # own thalami (no registration; the same from birth to old age), the lateral-inferior pocket of
@@ -716,7 +785,7 @@ def _thalami_if_synthseg(afq, sh_img, synthseg_thalamus):
 
 
 def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midline=(), fornix=True,
-              ends_only=False, mni=False, lgn=None):
+              ends_only=False, mni=False, lgn=None, lgn_grow_mm=0.0):
     """bundle_specs_iter, writing each bundle's ROI masks as it goes: start / end, the include
     ROIs (labelled 1, 2, ... in pyAFQ's order) and the exclude ROIs (without the other
     hemisphere, which cross_midline=False bundles exclude too).  A mask a bundle no longer has
@@ -737,7 +806,8 @@ def roi_specs(afq, sh_img, transient, stem, bundles=None, thalamus=None, no_midl
     for spec in bundle_specs_iter(afq, sh_img, transient, bundles, thalamus=thalamus, no_midline=no_midline,
                                   fornix=fornix,
                                   hypo_file=f"{stem}_model-synthseg2hypo_dseg.nii.gz",
-                                  parc_file=parc_file_of(stem), ends_only=ends_only, mni=mni, lgn=lgn):
+                                  parc_file=parc_file_of(stem), ends_only=ends_only, mni=mni, lgn=lgn,
+                                  lgn_grow_mm=lgn_grow_mm):
         b = f"{stem}_bundle-{re.sub(r'[^A-Za-z0-9]', '', spec['name'])}"
         save = lambda m, desc: nib.save(nib.Nifti1Image(np.asarray(m, np.uint8), sh_img.affine),  # noqa: E731
                                         f"{b}_desc-{desc}_mask.nii.gz")
@@ -797,7 +867,7 @@ def subtract_densities(afq, out, names):
 
 
 def write_rois(afq, bundles=None, moments=False, mni=False, no_midline=(), page=True,
-               out_dir=None, fornix=True, ends_only=False, lgn=None):
+               out_dir=None, fornix=True, ends_only=False, lgn=None, lgn_grow_mm=0.0):
     """Write the bundles' ROI masks as the solves would use them -- start / end, include /
     exclude, and the gates the include ROIs become (mpat.gates), with the ends cut or made --
     without solving anything, and a viewer page showing them.  A bundle with no run outputs in
@@ -819,7 +889,7 @@ def write_rois(afq, bundles=None, moments=False, mni=False, no_midline=(), page=
     zooms = sh_img.header.get_zooms()[:3]
     shown = []
     for spec in roi_specs(afq, sh_img, transient, stem, names, thal, no_midline, fornix, ends_only=ends_only,
-                          mni=mni, lgn=lgn):
+                          mni=mni, lgn=lgn, lgn_grow_mm=lgn_grow_mm):
         spec = apply_gates(spec, transient, zooms, stem, sh_img.affine, end_tissue=np.isin(absorb, VALID_ENDS))
         key = re.sub(r"[^A-Za-z0-9]", "", spec["name"])
         if key not in done:
@@ -1050,13 +1120,13 @@ def _bytes(x):
 
 def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angle=35.0, double_odf=True,
         cores=True, viz=True, mni=False, max_length=250.0, viz_rois=True,
-        no_midline=(), out_dir=None, verbose=False, fornix=True, flux=False,
+        no_midline=(), out_dir=None, verbose=False, fornix=True, flux=False, quantify=False,
         fixels=False, viz_colormap=None, ptt=False, step=1.0, stop_mass=None, fod_thresh=None,
         fod_power=None, curv_sigma=None, probe_radius=None, sift2=False, arbor=False,
         arbor_branches=5, save_transitions=False, live=None, ends_only=False, movie=None,
-        flowlines=0, flowline_spacing=None,
+        current=True, flowlines=0, flowline_spacing=None,
         flowline_continue_floor=1e-4, flowline_formats=("trk",), flowline_seed="bundle", flowline_floor=1e-3,
-        flowline_weights=False, lgn=None):
+        flowline_weights=False, lgn=None, lgn_grow_mm=None):
     """Segment pyAFQ's bundles with MPAT.
 
     afq         ``ParticipantAFQ`` or ``GroupAFQ`` (every participant in turn)
@@ -1103,6 +1173,8 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                 thalami (with pyAFQ's SynthSeg tissue: pve unset or "synthseg"; see bundle_specs)
     lgn         the optic radiations' LGN: a HIPS-THOMAS output folder or (left, right) masks on
                 pyAFQ's T1 (default: SynthSeg's guess, mpat.afq.lgn_guess)
+    lgn_grow_mm the LGN ends grown by this much (mm; None: LGN_GROW_MM): the chain's one-voxel hops
+                end in fewer of the guessed ball's voxels than Galerkin's walkers do
     ends_only   drop the bundles' include ROIs (waypoints); with mni, the optic radiations then end
                 in the LGN's eighth of the template thalamus (bundle_specs_iter)
     Every include ROI is a gate and the ends are cut to (or made on) the gates' outer sides
@@ -1110,6 +1182,15 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     the end ROI taken out of both), so 2 columns instead of 2^n x 2 or 3.
     movie       also write each bundle's solves as a video, <bundle>_desc-solves.mp4
                 (mpat.solvemovie): at most this many frames per solve (e.g. 40); not with live
+    current     write each bundle's current -- the net flow of its walkers from one end to the
+                other (_desc-current_dwimap, 3 volumes, mm) -- and its colour image
+                (_desc-colorflow_dwimap); one more flux pass per bundle in the solve
+    flowlines   also trace up to this many streamlines along each bundle's current (mpat.flowlines;
+                the slow part: tens of seconds a bundle); 0: none
+    quantify    also quantify each bundle (mpat.quantify): its AFD share of every fixel (needing the
+                fODF's fixels and one unconditioned whole-brain solve), chord-weighted TDI, harmonic
+                coordinate, flux coherence and branching maps, and the table's mean length, AFD
+                volume and area and cut flux.  Off: none of these, and none of their solves
     flux        also write each bundle's edge flux (mpat.fields): the expected streamline steps
                 from every voxel into each of its 26 neighbours, and the flux through each
                 voxel.  Not with moments.  The fields themselves are not kept here; use
@@ -1142,14 +1223,19 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     Returns {bundle: BundleResult} (a dict per participant for a GroupAFQ)."""
     import numba
 
+    if lgn_grow_mm is None:
+        lgn_grow_mm = LGN_GROW_MM
+
     if hasattr(afq, "pAFQ_list"):
-        kw = dict(cores=cores, viz=viz, mni=mni, lgn=lgn, max_length=max_length,
+        kw = dict(cores=cores, viz=viz, mni=mni, lgn=lgn, lgn_grow_mm=lgn_grow_mm, max_length=max_length,
                   viz_rois=viz_rois, no_midline=no_midline,
-                  verbose=verbose, fornix=fornix, flux=flux, fixels=fixels, viz_colormap=viz_colormap,
+                  verbose=verbose, fornix=fornix, flux=flux, quantify=quantify, fixels=fixels,
+                  viz_colormap=viz_colormap,
                   ptt=ptt, step=step, stop_mass=stop_mass, fod_thresh=fod_thresh, fod_power=fod_power,
                   curv_sigma=curv_sigma, probe_radius=probe_radius, sift2=sift2, arbor=arbor,
                   arbor_branches=arbor_branches, save_transitions=save_transitions, live=live,
-                  ends_only=ends_only, movie=movie, flowlines=flowlines, flowline_spacing=flowline_spacing,
+                  ends_only=ends_only, movie=movie, current=current, flowlines=flowlines,
+                  flowline_spacing=flowline_spacing,
                   flowline_continue_floor=flowline_continue_floor, flowline_formats=flowline_formats,
                   flowline_seed=flowline_seed, flowline_floor=flowline_floor, flowline_weights=flowline_weights)
         return {f"sub-{s}_ses-{t}": run(p, n_proc, max_mem, bundles, moments, tol, angle, double_odf, **kw,
@@ -1176,7 +1262,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
         # each bundle's ROIs warped just before its group is solved, its ROI masks written then
         # (the solve keeps what it needs, so the ROIs can go)
         for spec in roi_specs(afq, sh_img, transient, stem, bundles, thal, no_midline, fornix,
-                              ends_only=ends_only, mni=mni, lgn=lgn):
+                              ends_only=ends_only, mni=mni, lgn=lgn, lgn_grow_mm=lgn_grow_mm):
             from .gates import apply_gates      # include ROIs as gates, ends on their outer sides: no avoid sets
 
             spec = apply_gates(spec, transient, sh_img.header.get_zooms()[:3], stem, sh_img.affine,
@@ -1199,7 +1285,8 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
     with clock("chain build / cache"):
         chain = Chain.build(sh, sh_img.header.get_zooms()[:3], transient, absorb, cfg,
                             cache=f"{stem}_desc-chain_cache.npz")
-    chain.currents = bool(flowlines)            # each bundle's current (BundleResult.current): mpat.flowlines
+    chain.currents = bool(current or flowlines)  # each bundle's current (BundleResult.current): mpat.flowlines
+    chain.edge_flux = bool(quantify)            # each bundle's 26-neighbour flux (BundleResult.flux26): quantify
     with clock("pyAFQ inputs"):
         seeds = np.argwhere((_on_grid(nib.load(afq.export("wm_gm_interface")), sh_img, 0) > 0) & transient)
     t_ol = time.perf_counter()
@@ -1237,8 +1324,16 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
 
     t_ijk = np.stack(np.unravel_index(chain.t_lin, chain.pshape), 1) - 1
     sh_rows = sh[tuple(t_ijk.T)]
+    # the fODF's fixels and the unconditioned whole-brain solve are only for what needs them: SIFT2,
+    # the bundles' quantification (each bundle's fixel share of the whole brain's), the transitions'
+    # ODX file; --fixels makes its own
+    odx = bool(save_transitions) and (save_transitions is True or
+                                      str(save_transitions).strip().lower() in ("odx", "both"))
+    need_lobes = (sift2 and not moments) or quantify or odx
+    lobes = whole = None
     with clock("whole-brain reference & lobes"):
-        lobes = segment_lobes(sh_rows, chain.geo)
+        if need_lobes:
+            lobes = segment_lobes(sh_rows, chain.geo)
         if sift2 and not moments:
             vox_vol = float(np.abs(np.linalg.det(sh_img.affine[:3, :3])))
             launches, s2_info = sift2_optimize_launches(
@@ -1250,8 +1345,9 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                 s2_info["final_fit"]["r2"],
                 s2_info["final_fit"]["pearson_r"],
             )
-        whole = segment_bundles(chain, [dict(name="whole brain")], launches, tol=tol, max_mem=budget,
-                                on_trapped=trapped)["whole brain"]
+        if quantify or odx:
+            whole = segment_bundles(chain, [dict(name="whole brain")], launches, tol=tol, max_mem=budget,
+                                    on_trapped=trapped)["whole brain"]
 
     if save_transitions:
         st_mode = "odx" if save_transitions is True else str(save_transitions).strip().lower()
@@ -1299,7 +1395,7 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
         odf[ijk] = coef
         maps["visitodf"] = (odf, "dwimap")
         qb = None
-        if getattr(res, "flux26", None) is not None or res.fields is not None:
+        if quantify and (getattr(res, "flux26", None) is not None or res.fields is not None):
             qb = quantify_bundle(chain, res, whole.density_class, sh_rows, sh_img.affine, lobes=lobes,
                                  compute_boundary_conductance=False)
             maps["afd"] = (chain.to_volume(qb.voxel_afd_t), "map")
@@ -1308,16 +1404,21 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             maps["coherence"] = (chain.to_volume(qb.flux_coherence_t), "map")
             maps["keff"] = (chain.to_volume(qb.branching_k_eff_t), "map")
             res.info["quantification"] = qb.summary
-        if res.current is not None and flowlines:
-            # up to N streamlines along the bundle's current, spread evenly, weighted to its density (mpat.flowlines)
+        if res.current is not None:
+            # the bundle's current (and its colour image); with flowlines, up to N streamlines along it,
+            # spread evenly, weighted to its density (mpat.flowlines)
             from .flowlines import colorflow
-            from .flowlines import flowlines as _flowlines
 
             zooms = np.asarray(sh_img.header.get_zooms()[:3], np.float64)
             cur = np.zeros(chain.shape + (3,), np.float32)
             cur[tuple((np.stack(np.unravel_index(chain.t_lin, chain.pshape), 1) - 1).T)] = res.current * zooms
             maps["current"] = (cur, "dwimap")
             maps["colorflow"] = (colorflow(cur), "dwimap")
+            res.current = None
+        if "current" in maps and flowlines:
+            from .flowlines import flowlines as _flowlines
+
+            cur = maps["current"][0]
             sm, em = (np.asarray(m, bool) for m in (res.start_mask, res.end_mask))
             launch, target = (sm, em) if res.info.get("current_toward") == "end" else (em, sm)
             with clock("flowlines"):
@@ -1327,7 +1428,6 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
                            spacing=flowline_spacing, continue_floor=flowline_continue_floor,
                            formats=tuple(flowline_formats), seed=flowline_seed, floor=flowline_floor,
                            weights=flowline_weights)
-            res.current = None
         res.start_mask = None
         res.end_mask = None
         if res.fields is not None:
@@ -1348,11 +1448,13 @@ def run(afq, n_proc, max_mem="auto", bundles=None, moments=False, tol=1e-6, angl
             json.dump(dict(bundle=res.name, config=cfg.key(), result=res.info,
                            valid_ends=[ABSORB_CLASSES[c] for c in (1, 3)],
                            density="expected steps of bundle streamlines in each voxel, all seeds",
-                           afd="AFD-calibrated intra-axonal bundle density per voxel (steradians, analytical SIFT2)",
-                           tdimm="expected physical chord length traversed per voxel (mm)",
-                           qharmonic="harmonic committor coordinate in [0, 1] along the reactive flux graph",
-                           coherence="reactive flux directional coherence in [0, 1] per voxel",
-                           keff="effective outgoing neighbour branching exp(H) in [1, 26] per voxel",
+                           **({"afd": "AFD-calibrated intra-axonal bundle density per voxel (steradians, "
+                                      "analytical SIFT2)",
+                               "tdimm": "expected physical chord length traversed per voxel (mm)",
+                               "qharmonic": "harmonic committor coordinate in [0, 1] along the reactive flux graph",
+                               "coherence": "reactive flux directional coherence in [0, 1] per voxel",
+                               "keff": "effective outgoing neighbour branching exp(H) in [1, 26] per voxel"}
+                              if qb is not None else {}),
                            endpoints="expected bundle endpoints per voxel (two per streamline)",
                            visitodf="the walkers' directions per voxel: SH (descoteaux07, legacy, "
                                     "lmax 8), expected visits per steradian",

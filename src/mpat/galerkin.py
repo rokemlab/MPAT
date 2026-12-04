@@ -14,20 +14,22 @@ stops instead as pyAFQ's GPU tracker, where the WM PVE trilinear at its point is
 the model is the tracker's, without its sampling.
 
 The scheme follows every walker at once, deterministically, and keeps where in a voxel they
-are.  The white matter is cut into bins (``bins`` per voxel side: 1, 3, 5, ...), and in each
-bin the walkers heading one direction are a density that is quadratic in position: 10
-coefficients (their number, mean and spread) on the orthonormal Legendre basis of the bin.
-One step, per direction:
+are.  In each white-matter voxel the walkers heading one direction are a density that is
+quadratic in position: 10 coefficients (their number, mean and spread) on the orthonormal
+Legendre basis of the voxel.  One step, per direction:
 
-- shift: the density moves by the step, exactly.  The bin is cut into pieces whose walkers
-  visit the same bins in the same order (by the planes where the landing bin changes and
-  those through the grid's edges along the step); each piece lands in one bin, where its
+- shift: the density moves by the step, exactly.  The voxel is cut into pieces whose walkers
+  visit the same voxels in the same order (by the planes where the landing voxel changes and
+  those through the grid's edges along the step); each piece lands in one voxel, where its
   density is projected back onto the quadratics (Galerkin: the 10 moments kept exactly),
   unless one of the voxels it passes is dead -- then its walkers leave the white matter there.
-  The geometry is the same in every bin, so each piece's integrals (a 10 x 10 matrix) are
+  The geometry is the same in every voxel, so each piece's integrals (a 10 x 10 matrix) are
   computed once per direction, exactly (degree-5 quadrature on its tetrahedra);
-- turn: in each bin, the walkers heading m move to m' in m's cone with probability
+- turn: in each voxel, the walkers heading m move to m' in m's cone with probability
   f(m') w(m') / sum over the cone of f w (the voxel's fODF; w the directions' solid angles).
+  With ``points`` (run's default, 3): by the fODF where each part of the voxel's walkers is --
+  interpolated at points^3 Gauss points of the voxel, as DIPY's trackers interpolate theirs --
+  and projected back onto the quadratics; more points resolve finer detail within a voxel.
 
 The scheme is linear, conserves walkers (up to those that leave), and its exact adjoint is its
 transpose: the backward solve (the probability that a walker ends in a set of voxels) is the
@@ -37,29 +39,25 @@ summed over all steps once, from the forward walkers summed over the steps.  Den
 dip a little below zero (a quadratic is not positive everywhere); maps are clipped at zero
 and the negative mass is reported.
 
-Walkers launch through each face between a valid end voxel and the white
-matter, in every direction of the fODF there that enters, f w |Omega . n| per face, spread
-evenly over the face (2 x 2 Gauss points per bin face) -- their first step is traced exactly
-from there.  A solve runs until the walkers still in the white matter are below ``tol`` of
-those launched (absolute values, bin by bin).
+Walkers launch through each face between a valid end voxel and the white matter, in every
+direction of the fODF there that enters, f w |Omega . n| per face, spread evenly over the
+white-matter voxel next to the face.  A solve runs until the walkers still in the white matter
+are below ``tol`` of those launched (absolute values, state by state).
 
 Bundles follow MPAT's rules (mpat.solve): end kinds, include ROIs by
 inclusion-exclusion over avoid sets, exclude ROIs taken out of the white matter.  Per avoid
-set and end kind: a forward solve from that kind's launches and a backward solve toward the
-kinds it pairs with (as many steps as the forward took, so that both count the same walkers:
-the transport identity).
+set and end kind (a round): a forward solve from that kind's launches and a backward solve
+toward the kinds it pairs with (as many steps as the forward took, so that both count the same
+walkers: the transport identity).
 
-Bins finer than the voxel (``bins`` 3, 5) keep a beam's position to a third, a fifth of a
-voxel, at kb^3 times the memory and work.  So a bundle with ``bins`` > 1 is solved twice: on
-whole voxels over all of the white matter, and then with the finer bins only where that
-first density reaches ``floor`` x its peak, grown by ``dilate`` voxels (walkers leaving that
-region are lost).
+The solves are mpat.channels': many at once on one model, a channel each -- a bundle's rounds,
+several bundles' -- sharing every step; one solve is a batch of one.
 
 Speed (identical results): states only where the fODF is non-zero (a walker leaves a turn only
 into such a direction), and landings only where a walker can land (from a step upwind, in a
 direction of the fODF there); every step a gather (no atomics); pieces with the same visits
 merged; empty sources skipped; the shifts' threads direction by direction (their reads
-coalesce); the turns a thread block per bin, the bin's directions gathered once into shared
+coalesce); the turns a thread block per voxel, its directions gathered once into shared
 memory and the cones summed from there; each bundle solved only on the white matter its
 exclusions leave it (Bundles: a hemisphere for one-sided bundles); each step replayed as a CUDA
 graph; the tallies (ends, densities) once per solve from the walkers summed over its steps.
@@ -81,7 +79,7 @@ import math
 import os
 import re
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from itertools import combinations
 from pathlib import Path
 
@@ -126,7 +124,8 @@ ODF_FLOOR = 1e-3        # visitation ODFs where the density reaches this x its p
 
 class Directions:
     """The walkers' directions (a DIPY sphere that holds each direction's reverse), their solid
-    angles (spherical Voronoi) and the turning cone of each (cptr into cidx)."""
+    angles (spherical Voronoi), the turning cone of each (cptr into cidx) and each cone entry's
+    turning prior (cw: 1 everywhere until ``persist``)."""
 
     def __init__(self, sphere="symmetric362", angle=35.0):
         from dipy.core.sphere import Sphere
@@ -147,6 +146,50 @@ class Directions:
         cone = G >= np.cos(np.deg2rad(angle)) - 1e-9
         self.cptr = np.concatenate([[0], np.cumsum(cone.sum(1))]).astype(np.int32)
         self.cidx = np.concatenate([np.flatnonzero(r) for r in cone]).astype(np.int32)
+        self.cw = np.ones(len(self.cidx), np.float32)
+        self.sigma = 0.0
+
+    def persist(self, length, step):
+        """A preference for going straight: each turn weighted by exp(-theta^2 / (2 sigma^2)),
+        sigma = sqrt(2 step / length) (radians; a worm-like chain of persistence length ``length``
+        over one step of ``step``, both mm), on top of the fODF, within the cone.  0: off (cw 1)."""
+        if not length:
+            self.cw[:] = 1.0
+            self.sigma = 0.0
+            return
+        if not length > 0:
+            raise ValueError(f"persistence: a length > 0 mm (0: off), not {length!r}")
+        self.sigma = float(np.sqrt(2.0 * step / length))
+        row = np.repeat(np.arange(self.M), np.diff(self.cptr))
+        th = np.arccos(np.clip(np.sum(self.v[row] * self.v[self.cidx], 1), -1.0, 1.0))
+        self.cw = np.exp(-0.5 * (th / self.sigma) ** 2).astype(np.float32)
+
+
+def lobe_sigma(sh_rows, dirs, chunk=20000):
+    """The fODF lobes' angular width (radians, per transverse axis): the median over the rows (voxels)
+    with an fODF of sqrt(<theta^2> / 2), theta the angle from the row's largest direction, over that
+    direction's cone, weighted f w -- the spread of a turn around its peak, as the walkers see it."""
+    n = np.diff(dirs.cptr)
+    idx = np.zeros((dirs.M, n.max()), np.int64)
+    th2 = np.zeros(idx.shape)
+    for m in range(dirs.M):
+        c = dirs.cidx[dirs.cptr[m]:dirs.cptr[m + 1]]
+        idx[m, :len(c)] = c
+        th2[m, :len(c)] = np.arccos(np.clip(dirs.v[c] @ dirs.v[m], -1.0, 1.0)) ** 2
+    mask = np.arange(idx.shape[1])[None, :] < n[:, None]
+    out = []
+    for s in range(0, len(sh_rows), chunk):
+        F = fodf_on(sh_rows[s:s + chunk], dirs) * dirs.w
+        pk = F.argmax(1)
+        Fc = np.take_along_axis(F, idx[pk], 1) * mask[pk]
+        den = Fc.sum(1)
+        ok = den > 0
+        out.append(0.5 * (Fc * th2[pk]).sum(1)[ok] / den[ok])
+    out = np.concatenate(out)
+    sig = float(np.sqrt(np.median(out))) if len(out) else 0.0
+    if not sig > 0:
+        raise ValueError("lobe_sigma: no fODF lobe wider than a direction")
+    return sig
 
 
 def fodf_on(sh_rows, dirs, chunk=20000):
@@ -186,7 +229,6 @@ def _call(f, *args, **kw):
                 log.warning("%s takes no %s here; ignored", f.__name__, k)
     return f(*args, **kw)
 
-PROFILE_STEPS = (2, 150)  # verbose: the steps timed kernel by kernel (synchronized)
 SLABS = int(os.environ.get("MPAT_GALERKIN_SLABS", "16"))   # turns at points: the steps slab by slab, the
                           # landings held for 3 slabs at a time (1: all of them, as without points)
 LOG_SECONDS = 30.0        # seconds between a solve's progress lines (5 with verbose)
@@ -402,8 +444,8 @@ def geometry(dvec, smm, procs=None):
     t0 = time.time()
     jobs = [(d, smm) for d in dvec]
     n = max(1, min(int(procs or os.cpu_count() or 1), 32))
-    log.info("galerkin: cutting a step into pieces for %d directions in %d process(es) (once per voxel size, step and "
-             "bins: cached in %s)", len(jobs), n if len(jobs) > 8 else 1, root)
+    log.info("galerkin: cutting a step into pieces for %d directions in %d process(es) (once per voxel size and step: "
+             "cached in %s)", len(jobs), n if len(jobs) > 8 else 1, root)
     res = None
     if n > 1 and len(jobs) > 8:
         try:
@@ -481,10 +523,6 @@ class _Progress:
         return True
 
 
-CONVERGE_EVERY = 16      # backward until converged: steps between its checks
-ARRIVAL_SHARES = (0.99, 0.999, 0.9999)     # verbose: the steps by which these shares of a solve's arrivals came
-
-
 STEP_VOX_WARN = (0.15, 1.0)    # a step outside these voxels (of the smallest side) is logged as a warning
 
 
@@ -505,26 +543,32 @@ def parse_step(step):
 
 @dataclass
 class GalerkinConfig:
-    bins: int = 1                    # bins per voxel side (1, 3, 5, ...)
     step: float = 0.5                # step length, in step_unit
     step_unit: str = "mm"            # "mm", or "vox": a fraction of the smallest voxel side
     angle: float = 35.0              # largest turn per step, degrees
     sphere: str = "symmetric362"     # the walkers' directions: a DIPY sphere holding each reverse
     tol: float = 1e-6                # a solve stops when the walkers left are below this x those launched
     max_steps: int = 5000            # steps per solve, at most
-    floor: float = 1e-3              # bins > 1: the fine solve where the voxel solve's density reaches this x peak
-    dilate: int = 2                  # ... grown by this many voxels
-    interp: str = "all"              # bins > 1: each bin its own fODF, interpolated between voxel centers
-                                     # ("all", the default: from every voxel, as DIPY's trackers; "wm": from
-                                     # white-matter voxels; "": each voxel's fODF in all its bins)
-    points: int = 0                  # > 0: each bin's walkers turn by the fODF interpolated at points^3 Gauss
-                                     # points of the bin (as DIPY's, where each walker is), not one per bin;
-                                     # 3 at least (a constant fODF then turns exactly as without); any bins
+    interp: str = "all"              # points: the fODF at a point is interpolated between voxel centers from
+                                     # every voxel ("all", as DIPY's trackers) or from the white-matter voxels
+                                     # alone ("wm")
+    points: int = 0                  # > 0: each voxel's walkers turn by the fODF interpolated at points^3 Gauss
+                                     # points of the voxel (as DIPY's, where each walker is), not one per voxel;
+                                     # 3 at least (a constant fODF then turns exactly as without); more points:
+                                     # finer detail of the fODF within a voxel
     stop: str = ""                   # "": walkers leave the white matter's voxels (tissue labels); "interp": as
                                      # pyAFQ's GPU tracker, a walker stops where the stop map (WM PVE), trilinear
                                      # at its landing point, is <= stop_threshold, and ends in that voxel
                                      # (points only: decided at each Gauss point; run's default)
     stop_threshold: float = 0.4      # stop "interp": pyAFQ's (cuslines') threshold
+    persistence_memory: float = 0.0  # > 0 (voxels of the smallest side): walkers prefer going straight -- each
+                                     # turn's fODF weighted by exp(-theta^2 / (2 sigma^2)), sigma = sqrt(2 step /
+                                     # Lp), a worm-like chain of persistence length Lp = 2 memory / sigma_f^2
+                                     # (sigma_f: the fODF lobes' width, lobe_sigma over the walkers' voxels): a
+                                     # walker's heading stays correlated over about this many voxels whatever the
+                                     # lobes' sharpness, and lags a bend of radius R by about memory / R radians.
+                                     # Keeps lanes through junctions (FiberCup, DiSCo: ~1 voxel) but narrows fans
+                                     # (real data); 0: off (the default)
     steer: float = 0.0               # > 0 (points only): curvature steering -- each direction's fODF tilted
                                      # toward the bend of its peak, measured from the neighbouring voxels' peaks
                                      # (steering_field); 1: by half the bend over a step (the midpoint rule:
@@ -533,9 +577,9 @@ class GalerkinConfig:
                                      # first): stop when their expected arrivals still to come are below tol x
                                      # those expected ("ends", the default), or when the walkers left are below
                                      # tol x those launched ("walkers", as every other solve)
-    prune: float = 1e-9              # seeded bundles: those forwards drop a bin's walkers when their expected
+    prune: float = 1e-9              # seeded bundles: those forwards drop a state's walkers when their expected
                                      # arrivals are below this x the solve's expected; the backwards drop a
-                                     # bin's importance when it times the all-halves forward's visits there is
+                                     # state's importance when it times the all-halves forward's visits there is
                                      # below this x the arrivals in that end kind (0: never).  What is dropped
                                      # is tallied (a bound on the arrivals lost).  Other bundles: no effect
 
@@ -545,10 +589,11 @@ class GalerkinConfig:
             d.pop("until")               # the defaults: as the keys of runs made before the options
         if not d["prune"]:
             d.pop("prune")
-        if not d["interp"]:
-            d.pop("interp")              # off: as the keys of runs made before the option
         if not d["points"]:
             d.pop("points")
+            d.pop("interp")              # (where the points' fODF is interpolated from)
+        if not d["persistence_memory"]:
+            d.pop("persistence_memory")  # off: as the keys of runs made before the option
         if not d["stop"]:
             d.pop("stop")
             d.pop("stop_threshold")
@@ -569,7 +614,7 @@ def _settled_free(dev):
 def raw_sf(sh, ijk, shape, dirs, among=None, chunk=20000):
     """The fODF clipped at 0 (no floor, not normalised) on the walkers' directions, at the voxels
     ``ijk`` and their 26 neighbours (only those in ``among``, a mask, if given): (rows, M) float32
-    and an (X, Y, Z) map of their rows (-1 elsewhere, read as no fODF).  What ``bin_fodf``
+    and an (X, Y, Z) map of their rows (-1 elsewhere, read as no fODF).  What ``point_fodf``
     interpolates."""
     from scipy import ndimage as ndi
 
@@ -620,9 +665,9 @@ def stop_value(stop_map, pos):
     return trilinear_or_nan(stop_map, pos)
 
 
-def point_domain(stop_map, shape, threshold, bins, points, chunk=20000):
-    """The voxels (of the fODF's grid, ``shape``) with a Gauss point of the turns (``bins``^3 bins of
-    ``points``^3 each) where the stop map exceeds ``threshold``: where walkers of stop "interp"
+def point_domain(stop_map, shape, threshold, points, chunk=20000):
+    """The voxels (of the fODF's grid, ``shape``) with a Gauss point of the turns (``points``^3 a
+    voxel) where the stop map exceeds ``threshold``: where walkers of stop "interp"
     can go on (elsewhere every point stops them).  For a stop map on its own grid (stop_value's
     (volume, A)); candidates first: the voxels a trilinear cell with a corner above the threshold
     reaches (only there can the map exceed it)."""
@@ -641,10 +686,7 @@ def point_domain(stop_map, shape, threshold, bins, points, chunk=20000):
             q = lo + np.asarray(d)
             ok = np.all(q <= hi, axis=1)
             cand[tuple(q[ok].T)] = True
-    qu, _ = gauss_points(points)
-    k3 = bins ** 3
-    rel = np.concatenate([(np.array([b // (bins * bins), (b // bins) % bins, b % bins])[None, :] + qu) / bins - 0.5
-                          for b in range(k3)])
+    rel = gauss_points(points)[0] - 0.5
     ijk = np.argwhere(cand)
     keep = np.zeros(len(ijk), bool)
     for a0 in range(0, len(ijk), chunk):
@@ -775,7 +817,7 @@ def point_fodf(sf, rows, pos, dirs, normalise=True):
 class _PointFODF:
     """The fODF at points of every voxel, on the device (galerkin.point_fodf there, one point at a
     time for all voxels at once): which directions have fODF at any of them (the states), and
-    each bin's weights from them."""
+    each state's weight from them."""
 
     def __init__(self, wp, K, dev, sf, rows, ijk, dirs, every=LOG_SECONDS):
         from .geometry import PMF_THRESHOLD
@@ -813,19 +855,16 @@ class _PointFODF:
             last = self._progress("fODF at the points (which directions)", i, len(offs), t0, last)
         return flags.numpy() > 0
 
-    def tables(self, plist, evox, edir, lvox, ldir, conep, conei, ztab, efw):
-        """For (bin, offset, weight) in plist: the states' f w there, times the weight, into efw[:,
-        bin] (their mean over the bin's points), and (ztab given: one point per bin) the landings'
-        1 / (cone's f w) into ztab[:, bin]."""
+    def tables(self, plist, evox, edir, efw):
+        """For (offset, weight) in plist: the states' f w there, times the weight, into efw (their
+        mean over the voxel's points)."""
         wp, K = self.wp, self.K
-        P, Lt = int(evox.shape[0]), int(lvox.shape[0])
+        P = int(evox.shape[0])
         t0 = last = time.perf_counter()
-        for i, (b, off, qw) in enumerate(plist, 1):
+        for i, (off, qw) in enumerate(plist, 1):
             self._at(off)
-            wp.launch(K.pt_state_k, dim=P, inputs=[evox, edir, self.fd, efw, b, qw], device=self.dev)
-            if ztab is not None:
-                wp.launch(K.pt_landing_k, dim=Lt, inputs=[lvox, ldir, self.fd, conep, conei, ztab, b], device=self.dev)
-            last = self._progress("fODF at the points (bin weights)", i, len(plist), t0, last)
+            wp.launch(K.pt_state_k, dim=P, inputs=[evox, edir, self.fd, efw, qw], device=self.dev)
+            last = self._progress("fODF at the points (weights)", i, len(plist), t0, last)
         wp.synchronize_device(self.dev)
 
     def release(self):
@@ -865,16 +904,6 @@ def gauss_points(g):
     return U, W
 
 
-def bin_fodf(sf, rows, ijk, kb, s, dirs):
-    """The fODF in bin ``s`` (sub index as the kernels': (x * kb + y) * kb + z) of each voxel of
-    ``ijk``: the clipped fODF interpolated trilinearly at the bin's center from the 8 voxel
-    centers around it (as DIPY's trackers interpolate theirs; a voxel ``raw_sf`` has no row for
-    counts as zero -- the bin's own voxel always weighs in), then as ``fodf_on``: values below PMF_THRESHOLD x its maximum zeroed, normalised to
-    integrate to 1 over the sphere.  (N, M) float32."""
-    b = np.array([s // (kb * kb), (s // kb) % kb, s % kb], np.float64)
-    return point_fodf(sf, rows, ijk + (b + 0.5) / kb - 0.5, dirs)      # the bin's center
-
-
 def _morton(ijk):
     """Morton (Z-order) codes of voxel indices (n, 3): neighbours in space stay close in the order."""
     code = np.zeros(len(ijk), np.int64)
@@ -884,7 +913,7 @@ def _morton(ijk):
     return code
 
 
-def _slabs(ijk, dvec, kb, n):
+def _slabs(ijk, dvec, n):
     """The white-matter voxels in ``n`` slabs along their longest axis, for steps slab by slab:
     (slab per voxel (int64), axis); every slab at least as thick as a step reaches along the axis
     (in voxels), so that a slab's steps only read its neighbours' walkers.  Fewer than 4 slabs
@@ -892,7 +921,7 @@ def _slabs(ijk, dvec, kb, n):
     if n <= 1 or len(ijk) == 0:
         return np.zeros(len(ijk), np.int64), None
     ax = int(np.argmax(ijk.max(0) - ijk.min(0)))
-    reach = max(1, math.ceil(math.ceil(float(np.abs(dvec[:, ax]).max()) - 1e-9) / kb))
+    reach = max(1, math.ceil(float(np.abs(dvec[:, ax]).max()) - 1e-9))
     plane = ijk[:, ax] - ijk[:, ax].min()
     count = np.bincount(plane)
     want = len(ijk) / n
@@ -966,10 +995,10 @@ class _LiveSolve:
 
 
 class Galerkin:
-    """The white matter (or ``region`` of it) in bins, the walkers' directions, the fODF and the
-    pieces of a step, on a Warp device; the solves; and bundles from them.
+    """The white matter (or ``region`` of it), the walkers' directions, the fODF and the pieces of
+    a step, on a Warp device; and bundles from its solves (mpat.channels).
 
-        model = Galerkin(sh, zooms, transient, absorb, GalerkinConfig(bins=1), device="cuda")
+        model = Galerkin(sh, zooms, transient, absorb, GalerkinConfig(points=3), device="cuda")
         res = model.bundle(dict(name="IFOF", include=[...], exclude=..., start=..., end=...))
     """
 
@@ -999,10 +1028,6 @@ class Galerkin:
         self.graphs = bool(dev.is_cuda) if graphs is None else bool(graphs)
         self.dirs = dirs = Directions(cfg.sphere, cfg.angle)
         M = dirs.M
-        self.kb = kb = int(cfg.bins)
-        if kb < 1:
-            raise ValueError("bins must be a positive integer")
-        self.k3 = k3 = kb ** 3
         transient = np.asarray(transient, bool)
         self.shape = shape = transient.shape
         self.V = int(np.prod(shape))
@@ -1019,12 +1044,24 @@ class Galerkin:
             "galerkin: step %.4g mm = %.4g voxels (smallest voxel side %.4g mm)%s", smm, self.step_vox, side,
             "" if lo <= self.step_vox <= hi else f": outside {lo:g}-{hi:g} voxels (shorter: many more steps per "
             f"solve; longer: a step may skip a voxel's fODF)")
-        hbin = zooms / kb
-        dvec = smm * dirs.v / hbin[None, :]
+        self.persistence, self.lobe_sigma = 0.0, None        # Lp (mm), sigma_f (radians)
+        if cfg.persistence_memory:
+            if not cfg.persistence_memory > 0:
+                raise ValueError(f"persistence_memory: > 0 voxels (0: off), not {cfg.persistence_memory!r}")
+            self.lobe_sigma = lobe_sigma(np.asarray(sh)[transient], dirs)
+            self.persistence = 2.0 * float(cfg.persistence_memory) * side / self.lobe_sigma ** 2
+            log.info("galerkin: fODF lobes %.1f deg wide (median): memory %g voxels (%g mm) is a persistence length "
+                     "of %.1f mm", np.degrees(self.lobe_sigma), cfg.persistence_memory,
+                     cfg.persistence_memory * side, self.persistence)
+        dirs.persist(self.persistence, smm)
+        if dirs.sigma:
+            log.info("galerkin: persistence length %g mm: turns weighted by a Gaussian of sigma %.1f deg per step",
+                     self.persistence, np.degrees(dirs.sigma))
+        dvec = smm * dirs.v / zooms[None, :]           # the steps, in voxels
         dom = transient if region is None else transient & np.asarray(region, bool)
         ijk = np.argwhere(dom).astype(np.int64)
         # the voxels slab by slab (steps in place, slab by slab: the turns at points), Morton within
-        slab, self.slab_axis = _slabs(ijk, dvec, kb, SLABS if int(cfg.points) else 1)
+        slab, self.slab_axis = _slabs(ijk, dvec, SLABS if int(cfg.points) else 1)
         o = np.lexsort((_morton(ijk), slab))
         self.ijk = ijk = ijk[o]
         slab = slab[o]
@@ -1052,17 +1089,14 @@ class Galerkin:
             self.valid[:] = True
         # the fODF on the directions, its support (the states) and its cones' mass
         stage("white matter")
-        # interp: each bin its own fODF (bin_fodf); the states are where any bin of the voxel has
-        # fODF, their f w and the landings' 1 / Z per bin (filled in below, once the landings are known)
-        if cfg.interp not in ("", "wm", "all"):
-            raise ValueError(f"interp: '' (off), 'wm' or 'all', not {cfg.interp!r}")
+        # points: the fODF at each Gauss point of a voxel; the states are where any of them has fODF
+        if cfg.interp not in ("all", "wm"):
+            raise ValueError(f"interp: 'all' or 'wm', not {cfg.interp!r}")
         self.points = npq = int(cfg.points)
         if npq and npq < 3:
             raise ValueError("points: 0 (off) or 3 or more per axis (fewer do not keep a constant fODF's turn exact)")
-        self.interp = interp = (bool(cfg.interp) and kb > 1) or npq > 0
-        self.ib = int(interp)
         self._raw = None
-        if npq:         # the Gauss points of a bin (unit-bin coordinates) and where they lie in voxel coordinates
+        if npq:         # the Gauss points of a voxel (unit-cube coordinates) and their weights
             self.qu, self.qw = gauss_points(npq)
             self.Q = len(self.qw)
         # the turns at points: a thread per direction (fused_point_kernels)
@@ -1073,20 +1107,14 @@ class Galerkin:
                              f"each (this sphere: {M})")
         if self.stop and not npq:
             raise ValueError("stop 'interp' is decided at the points of the turns: points >= 3")
-        if interp:      # "wm": the white matter's fODFs alone (the field the walkers know without interp)
+        if npq:         # "wm": interpolated from the white matter's fODFs alone; else from every voxel's
             sf_raw, sf_rows = raw_sf(sh, ijk, shape, dirs, among=transient if cfg.interp == "wm" else None)
-            # the points the fODF is read at: Gauss points of each bin (points) or its centre
-            if npq:
-                plist = [(b, (np.array([b // (kb * kb), (b // kb) % kb, b % kb]) + self.qu[q]) / kb
-                          - 0.5, float(self.qw[q])) for b in range(k3) for q in range(self.Q)]
-            else:
-                plist = [(b, (np.array([b // (kb * kb), (b // kb) % kb, b % kb]) + 0.5) / kb - 0.5, 1.0)
-                         for b in range(k3)]
+            plist = [(self.qu[q] - 0.5, float(self.qw[q])) for q in range(self.Q)]    # from the voxel's center
             pf = _PointFODF(wp, K, dev, sf_raw, sf_rows, ijk, dirs, self.log_every)
-            F = pf.support([o for _, o, _ in plist]).astype(np.float32)   # the states: fODF at any point
+            F = pf.support([o for o, _ in plist]).astype(np.float32)      # the states: fODF at any point
         else:
             F = fodf_on(np.asarray(sh)[tuple(ijk.T)], dirs)
-        stage("fODF" + (f" in each of the {k3} bins" if interp else ""))
+        stage("fODF" + (f" at {self.Q} points of each voxel" if npq else ""))
         self.order = _order(dirs.v)
         rank = np.empty(M, np.int64)
         rank[self.order] = np.arange(M)
@@ -1099,9 +1127,9 @@ class Galerkin:
         eidx = np.full((M, Nv), -1, np.int32)
         eidx[mm, vv] = np.arange(P, dtype=np.int32)
         efw = (F[vv, mm] * dirs.w[mm]).astype(np.float32)
-        cone = np.zeros((M, M), np.float32)
+        cone = np.zeros((M, M), np.float32)              # the turning prior within each cone (1: none)
         for m in range(M):
-            cone[m, dirs.cidx[dirs.cptr[m]:dirs.cptr[m + 1]]] = 1.0
+            cone[m, dirs.cidx[dirs.cptr[m]:dirs.cptr[m + 1]]] = dirs.cw[dirs.cptr[m]:dirs.cptr[m + 1]]
         zi = np.empty((M, Nv), np.float32)
         fw = F * dirs.w[None, :].astype(np.float32)
         for s in range(0, Nv, 50000):
@@ -1113,8 +1141,8 @@ class Galerkin:
         geo = geometry(dvec, smm, procs)
         self.npieces = np.diff(geo["gptr"])
         stage("pieces")
-        # Walkers land in (bin, m) only from a voxel within a step upwind where m is in the fODF's
-        # support (states live nowhere else): zero zi elsewhere, and the per-(bin, direction)
+        # Walkers land in (voxel, m) only from a voxel within a step upwind where m is in the fODF's
+        # support (states live nowhere else): zero zi elsewhere, and the per-(voxel, direction)
         # kernels (fwd_shift, bwd_turn) skip it.  Nothing there is ever read, so the results are
         # the same; with wide cones most directions with fODF in their cone are such.
         zpos = float((zi > 0).mean())
@@ -1124,8 +1152,7 @@ class Galerkin:
         offs = {}
         for m in range(M):
             land = geo["land"][geo["gptr"][m]:geo["gptr"][m + 1]]
-            ax = [sorted({(s_ + l) // kb for s_ in range(kb) for l in set(land[:, a].tolist())}) for a in range(3)]
-            for o in itertools.product(*ax):
+            for o in itertools.product(*[sorted(set(land[:, a].tolist())) for a in range(3)]):
                 offs.setdefault(o, []).append(m)
         for o, ms in offs.items():
             src = ijk - np.asarray(o)
@@ -1137,9 +1164,7 @@ class Galerkin:
             need[np.ix_(ms, np.flatnonzero(ok))] |= sup[np.ix_(ms, sv[ok])]
         # the launch faces: a valid end voxel (not white matter) next to the domain
         faces = []
-        base = ijk * kb
         for a in range(3):
-            a1, a2 = (a + 1) % 3, (a + 2) % 3
             for side in (-1, 1):
                 q = ijk.copy()
                 q[:, a] += side
@@ -1150,19 +1175,14 @@ class Galerkin:
                 n = int(ok.sum())
                 if not n:
                     continue
-                p0 = base[ok].astype(np.float64)
-                b0 = base[ok].copy()
-                if side == 1:                  # the face at the voxel's + side: walkers enter heading -
-                    p0[:, a] += kb
-                    b0[:, a] += kb - 1
-                faces.append((np.flatnonzero(ok), q[ok], np.full(n, a), np.full(n, -side), p0, b0,
-                              np.tile(_E[a1].astype(np.int64), (n, 1)), np.tile(_E[a2].astype(np.int64), (n, 1))))
-        cat = [np.concatenate([f[i] for f in faces]) if faces else np.zeros((0, 3) if i in (1, 4, 5, 6, 7) else 0)
-               for i in range(8)]
+                # (the face at the voxel's + side: walkers enter heading -)
+                faces.append((np.flatnonzero(ok), q[ok], np.full(n, a), np.full(n, -side)))
+        cat = [np.concatenate([f[i] for f in faces]) if faces else np.zeros((0, 3) if i == 1 else 0)
+               for i in range(4)]
         fo = np.argsort(slab[cat[0]], kind="stable") if len(cat[0]) else np.zeros(0, np.int64)
         cat = [c[fo] for c in cat]                          # slab by slab
         self.nfaces = len(cat[0])
-        # each face's entering directions land in its voxel: the walkers start in the white-matter bin
+        # each face's entering directions land in its voxel: the walkers start in the white-matter voxel
         # next to the face, heading in (launch).  A step shorter than a voxel lands there from the voxel
         # itself; a longer one does not, and without this their landing would be missing and they lost
         for a in range(3):
@@ -1176,9 +1196,6 @@ class Galerkin:
         self.landing_share = (float((zi > 0).mean()), zpos)
         self.state_share = P / float(Nv * M)
         stage("landings")
-        g = 0.5 / math.sqrt(3.0)
-        pts = [(i + 0.5 + su * g, j + 0.5 + sv * g) for i in range(kb) for j in range(kb)
-               for su in (-1, 1) for sv in (-1, 1)]
         # the landings, voxel by voxel (the turns' buffer), and the threads' orders
         lv, lm = np.nonzero(zi.T > 0)
         self.Lt = Lt = len(lv)
@@ -1198,21 +1215,19 @@ class Galerkin:
         sperm = np.lexsort((mm, vv)).astype(np.int32)            # the turn: voxel by voxel
         vptr = np.concatenate([[0], np.cumsum(np.bincount(vv, minlength=Nv))]).astype(np.int32)
         lptr = np.concatenate([[0], np.cumsum(np.bincount(lv, minlength=Nv))]).astype(np.int32)
-        if interp:                      # per bin (and point): filled on the device below, once the states are there
-            efw = np.zeros((P, k3), np.float32)          # with points: their mean over the bin (launches, pictures)
-            lzi = (np.ones if npq else np.zeros)((Lt, k3), np.float32)   # points: the turn divides, not the shift
-            if npq:
-                self._raw = (sf_raw, sf_rows)            # seeds read the fODF at their own point
+        if npq:                         # filled on the device below, once the states are there
+            efw = np.zeros(P, np.float32)                # the mean of f w over the voxel's points (launches, pictures)
+            lzi = np.ones(Lt, np.float32)                # points: the turn divides, not the shift
+            self._raw = (sf_raw, sf_rows)                # seeds read the fODF at their own point
             del sf_raw, sf_rows
-        else:
-            efw, lzi = efw.reshape(-1, 1), lzi.reshape(-1, 1)
+        efw = efw.reshape(-1, 1)
         if dev.is_cuda:
             free = _settled_free(dev)
-            need = self.need(Nv, M, P, Lt, k3, geo)
-            self.state_bytes = 40.0 * P * k3
+            need = self.need(Nv, M, P, Lt, geo)
+            self.state_bytes = 40.0 * P
             if need - self.state_bytes > 0.9 * free:
                 log.warning("galerkin: a bundle needs about %.1f GB on %s, seeded walkers %.1f GB, and %.1f GB is "
-                            "free: expect out-of-memory errors; use fewer bins, a smaller sphere or a longer step",
+                            "free: expect out-of-memory errors; use a smaller sphere or a longer step",
                             need / 1e9, dev, (need - self.state_bytes) / 1e9, free / 1e9)
             elif need > 0.9 * free:
                 log.warning("galerkin: a bundle needs about %.1f GB on %s and %.1f GB is free: expect out-of-memory "
@@ -1230,29 +1245,23 @@ class Galerkin:
         self.d_eidxT = put(eidx.T, wp.int32)
         self.d_lidx = put(lidx, wp.int32)
         self.d_ldir, self.d_lvox = put(lm.astype(np.int32), wp.int32), put(lv.astype(np.int32), wp.int32)
-        self.d_lzi = put(lzi, wp.float32)               # (Lt, 1), or (Lt, kb^3) with interp
+        self.d_lzi = put(lzi, wp.float32)               # (Lt,)
         self.d_lperm, self.d_sperm = put(lperm, wp.int32), put(sperm, wp.int32)
         self.d_vptr, self.d_lptr = put(vptr, wp.int32), put(lptr, wp.int32)
-        self.k_fwd_turn, self.k_bwd_turn = K.turn_kernels(M)
         self.d_edir, self.d_evox = put(edir, wp.int32), put(vv.astype(np.int32), wp.int32)
-        self.d_efw = put(efw, wp.float32)               # (P, 1), or (P, kb^3) with interp
+        self.d_efw = put(efw, wp.float32)               # (P, 1)
         if npq:                                          # the turns at points: their buffers
             self.d_phi = put(basis(self.qu).astype(np.float32), K.vec10)
             self.d_qw = put(self.qw.astype(np.float32), wp.float32)
             # each point's corner block (offset from the voxel's centre) and place in it
-            off = np.zeros((k3, self.Q, 3), np.int32)
-            frac = np.zeros((k3, self.Q, 3), np.float32)
-            order = np.zeros((k3, self.Q), np.int32)
-            for b in range(k3):
-                rel = (np.array([b // (kb * kb), (b // kb) % kb, b % kb])[None, :] + self.qu) / kb - 0.5
-                lo = np.floor(rel)
-                off[b], frac[b] = lo.astype(np.int32), (rel - lo).astype(np.float32)
-                order[b] = np.lexsort((off[b][:, 2], off[b][:, 1], off[b][:, 0]))     # points sharing corners together
-            self.d_qoff = put(off.reshape(-1, 3), wp.vec3i)
-            self.d_qfrac = put(frac.reshape(-1, 3), wp.vec3)
-            self.d_qorder = put(order.ravel(), wp.int32)
-            # the turns: a thread per direction, the bin's values in registers
-            self.k_fwd_fused, self.k_bwd_fused = K.fused_point_kernels(M)
+            rel = self.qu - 0.5
+            lo = np.floor(rel)
+            off, frac = lo.astype(np.int32), (rel - lo).astype(np.float32)
+            order = np.lexsort((off[:, 2], off[:, 1], off[:, 0])).astype(np.int32)   # points sharing corners together
+            self.d_qoff = put(off, wp.vec3i)
+            self.d_qfrac = put(frac, wp.vec3)
+            self.d_qorder = put(order, wp.int32)
+            # the turns: a thread per direction, the voxel's values in registers
             self.fused_block = K.fused_block(M)
             self.steer = int(cfg.steer > 0)
             if self.steer:
@@ -1262,13 +1271,11 @@ class Galerkin:
             else:
                 self.d_kpk = self.d_kpu = put(np.zeros((1, 1, 3), np.float32), v3)
             if self.stop:       # each point's stop flag: the stop map, trilinear there, <= the threshold
-                rel = np.stack([(np.array([b // (kb * kb), (b // kb) % kb, b % kb])[None, :] + self.qu) / kb - 0.5
-                                for b in range(k3)]).reshape(-1, 3)
-                flags = np.zeros((Nv, k3 * self.Q), np.uint8)
+                flags = np.zeros((Nv, self.Q), np.uint8)
                 for a0 in range(0, Nv, 20000):
                     pos = (ijk[a0:a0 + 20000, None, :] + rel[None]).reshape(-1, 3)
                     val = stop_value(stop_map, pos)
-                    flags[a0:a0 + 20000] = (np.isnan(val) | (val <= cfg.stop_threshold)).reshape(-1, k3 * self.Q)
+                    flags[a0:a0 + 20000] = (np.isnan(val) | (val <= cfg.stop_threshold)).reshape(-1, self.Q)
                 self.d_stopq = put(flags, wp.uint8)
                 log.info("galerkin: stopping as pyAFQ's (stop map <= %g, trilinear at each point): %.1f%% of the "
                          "%d points stop; %d voxels have points that do", cfg.stop_threshold, 100 * flags.mean(),
@@ -1276,16 +1283,15 @@ class Galerkin:
                 del flags
         del zi, eidx, lidx
         self.d_conep, self.d_conei = put(dirs.cptr, wp.int32), put(dirs.cidx, wp.int32)
+        self.d_conew = put(dirs.cw, wp.float32)
         if npq:             # the turns at points: the cone indices as uint16 (directions < 2^16)
             self.d_conei_f = put(np.asarray(dirs.cidx).astype(np.uint16), wp.uint16)
-        if interp:      # f w of each state and 1 / (its cone's f w) of each landing, at every point
-            pf.tables(plist, self.d_evox, self.d_edir, self.d_lvox, self.d_ldir, self.d_conep, self.d_conei,
-                      None if npq else self.d_lzi, self.d_efw)
-            if npq:                 # the turns read the fODFs themselves
-                self.d_sf, self.d_rows, self.d_w = pf.sf, pf.rows, pf.w
+        if npq:         # each state's f w, its mean over the points; the turns read the fODFs themselves
+            pf.tables(plist, self.d_evox, self.d_edir, self.d_efw)
+            self.d_sf, self.d_rows, self.d_w = pf.sf, pf.rows, pf.w
             pf.release()
             del pf
-            stage(f"fODF at {self.Q} points of each of the {k3} bins" if npq else "fODF weights per bin")
+            stage("fODF weights")
         self.d_gptr, self.d_land = put(geo["gptr"], wp.int32), put(geo["land"], v3i)
         self.d_A = put(geo["A"], K.mat10)
         self.d_AT = put(np.transpose(geo["A"], (0, 2, 1)), K.mat10)
@@ -1296,26 +1302,16 @@ class Galerkin:
         self.d_fvox = put(cat[0].astype(np.int32), wp.int32)
         self.d_fgv = put(cat[1].reshape(-1, 3).astype(np.int32), v3i)
         self.d_fax, self.d_fsg = put(cat[2].astype(np.int32), wp.int32), put(cat[3].astype(np.int32), wp.int32)
-        self.d_fb0 = put(cat[5].reshape(-1, 3).astype(np.int32), v3i)
-        self.d_fu = put(cat[6].reshape(-1, 3).astype(np.int32), v3i)
-        self.d_fv = put(cat[7].reshape(-1, 3).astype(np.int32), v3i)
-        self.d_gpts = put(np.array(pts, np.float32), wp.vec2)
-        self.d_none3 = wp.zeros((1, 1, 1), dtype=wp.float32, device=dev)
-        self.d_none_y = wp.zeros((1, 1), dtype=K.vec10, device=dev)      # (launches that touch no landings)
         if not self.stop:
             self.d_stopq = wp.zeros((1, 1), dtype=wp.uint8, device=dev)
-        self.d_stopend = wp.zeros(Nv if self.stop else 1, dtype=wp.float64, device=dev)   # the walkers stopped
         self.use_stop = int(self.stop)
         self.nblk = 65536 if dev.is_cuda else 64
-        self.ybuf = self.rho = None
         self.movie = None                # a SolveMovie recording the solves (mpat.solvemovie), or None
         self.live_view = None            # an mpat.live.LiveView drawing the bundles as they are solved, or None
         self.interleave = False          # bundle: each forward and its backward a step of each in turn
-        self.flowlines = False           # bundle: keep one round's current (self.flow)
+        self.flowlines = False           # bundle: keep its current (self.flow; channels.bundles: self.flows)
         self.flow = None
-        self.rho_tmp = None
-        self.launch_dir = (0.0, 0.0, 0.0)     # bundle(): launches only in directions with Omega.this > 0
-        self.d_ones = None
+        self.flows = {}
         stage("upload")
         if not getattr(Galerkin, "_kernels_on", {}).get(str(dev)):
             log.info("galerkin: loading the kernels on %s (the first run compiles them, a minute or two; then cached)",
@@ -1325,60 +1321,33 @@ class Galerkin:
             Galerkin._kernels_on = {**getattr(Galerkin, "_kernels_on", {}), str(dev): True}
             stage("kernels")
         log.info("galerkin setup: %s", ", ".join(stages))
-        log.info("galerkin on %s: %d white-matter voxels (%s mm) x %d^3 bins, %d directions (sphere %s, %.1f per "
-                 "turn within %g deg), step %.3g mm; fODF support %.0f%% (%d states x %d bins); %.1f pieces per step "
-                 "(at most %d); walkers land in %.0f%% of (bin, direction) (%.0f%% with fODF in the cone); %d launch "
-                 "faces; about %.1f GB per bundle; "
-                 "set up in %.1fs", dev, Nv, "x".join(f"{z:g}" for z in zooms), kb, M, cfg.sphere,
-                 (dirs.cptr[1:] - dirs.cptr[:-1]).mean(), cfg.angle, smm, 100.0 * P / (Nv * M), P, k3,
+        log.info("galerkin on %s: %d white-matter voxels (%s mm), %d directions (sphere %s, %.1f per "
+                 "turn within %g deg), step %.3g mm; fODF support %.0f%% (%d states); %.1f pieces per step "
+                 "(at most %d); walkers land in %.0f%% of (voxel, direction) (%.0f%% with fODF in the cone); %d launch "
+                 "faces; about %.1f GB per round of a bundle; "
+                 "set up in %.1fs", dev, Nv, "x".join(f"{z:g}" for z in zooms), M, cfg.sphere,
+                 (dirs.cptr[1:] - dirs.cptr[:-1]).mean(), cfg.angle, smm, 100.0 * P / (Nv * M), P,
                  self.npieces.mean(), self.npieces.max(), 100 * self.landing_share[0], 100 * self.landing_share[1],
-                 self.nfaces, self.need(Nv, M, P, Lt, k3, geo) / 1e9, time.time() - t0)
+                 self.nfaces, self.need(Nv, M, P, Lt, geo) / 1e9, time.time() - t0)
 
-    def need(self, Nv, M, P, Lt, k3, geo):
-        """Device bytes a bundle needs at the peak: the lookups (states and landings by voxel and
-        direction), the pieces, the density by direction, two state arrays (forward: the walkers,
-        stepped in place, and their sum over the steps; backward: the importance and that sum)
-        and the turns' buffer (the landings; with slabs, the ring of 3 slabs' landings)."""
+    def need(self, Nv, M, P, Lt, geo):
+        """Device bytes a round of a bundle (one channel) needs at the peak: the lookups (states and
+        landings by voxel and direction), the pieces, the density by direction, two state arrays
+        (forward: the walkers, stepped in place, and their sum over the steps; backward: the
+        importance and that sum) and the turns' buffer (the landings; with slabs, the ring of 3
+        slabs' landings)."""
         return (12.0 * Nv * M + 16.0 * P + 12.0 * Lt + sum(v.nbytes for v in geo.values()) * 1.2 + 4.0 * Nv * M
-                + 2 * 40.0 * P * k3 + 40.0 * getattr(self, "W", Lt) * k3 + 8.0 * self.V * 3
-                + (4.0 * (P + Lt) * k3 if self.interp else 0.0)
-                + (6.0 * Nv * M if self.points else 0.0))
+                + 2 * 40.0 * P + 40.0 * getattr(self, "W", Lt) + 8.0 * self.V * 3
+                + (4.0 * (P + Lt) + 6.0 * Nv * M if self.points else 0.0))
 
     def release(self):
         """Free the device arrays."""
         for k in [k for k in vars(self) if k.startswith("d_")]:
             setattr(self, k, None)
-        self.ybuf = self.rho = None
 
-    # -------------------------------------------------------------- device helpers
-    def _vec10(self, n):
-        """(n, kb^3) vec10 on the device, zeroed, viewing a float array (n, kb^3 x 10) -- its ``f``
-        -- that the tiled turns gather from."""
-        wp = self.wp
-        f = wp.zeros((n, self.k3 * 10), dtype=wp.float32, device=self.dev)
-        v = wp.array(ptr=f.ptr, dtype=self.K.vec10, shape=(n, self.k3), device=self.dev)
-        v.f = f
-        return v
-
-    def _state(self):
-        return self._vec10(self.P)
-
-    def _picture(self, x, importance):
-        """A state on the device as a (X, Y, Z) volume: the walkers per voxel, or (importance) the
-        fODF-weighted mean importance per voxel (a probability)."""
-        wp = self.wp
-        if importance:
-            w, ib = self.d_efw, self.ib
-        else:
-            if self.d_ones is None:
-                self.d_ones = wp.array(np.ones((self.P, 1), np.float32), dtype=wp.float32, device=self.dev)
-            w, ib = self.d_ones, 0
-        out = wp.zeros(self.Nv, dtype=wp.float32, device=self.dev)
-        wp.launch(self.K.voxel_sum_k, dim=(self.P, self.k3), inputs=[x, self.d_evox, w, ib, out], device=self.dev)
-        vol = np.zeros(self.shape, np.float32)
-        vol[tuple(self.ijk.T)] = np.maximum(out.numpy(), 0) / (self.k3 if importance else 1)
-        return vol
-
+    # -------------------------------------------------------------- what the solves share
+    # The solves themselves are mpat.channels.Batch's: many at once on this model, a channel each
+    # (one solve: a batch of one).
     def _flow(self, J, density, tv, kl, what):
         """The bundle's current (mpat.flowlines), after its rounds: ``J`` (Nv, 3), every round's
         density per heading x the heading summed over headings, each pointed from the launch end
@@ -1393,244 +1362,17 @@ class Galerkin:
         return dict(density=np.asarray(density, np.float32).reshape(shape), current=Jv.reshape(shape + (3,)),
                     launch=launch.reshape(shape), target=(np.asarray(tv) > 0).reshape(shape))
 
-    def _grid(self, a):
-        return self.wp.array(np.asarray(a, np.float32).reshape(self.shape), dtype=self.wp.float32, device=self.dev)
-
-    def _alive(self, avoid):
-        return self.wp.array((~np.asarray(avoid, bool).ravel()[self.lin]).astype(np.uint8), dtype=self.wp.uint8,
-                             device=self.dev)
-
-    def _launch(self, mode, alive, bval=None, outv=None, n=None):
-        """The launches (K.launch_k), all of them or slab n's faces."""
-        wp, K = self.wp, self.K
-        f0, f1 = (0, self.nfaces) if n is None else (int(self.fslab[n]), int(self.fslab[n + 1]))
-        if f1 <= f0:
-            return
-        fa = [a[f0:f1] for a in (self.d_fvox, self.d_fgv, self.d_fax, self.d_fsg, self.d_fb0, self.d_fu, self.d_fv)]
-        y = self.d_none_y if self.ybuf is None else self.ybuf
-        wp.launch(K.launch_k, dim=(f1 - f0, int(self.d_gpts.shape[0])),
-                  inputs=[int(mode), *fa, self.d_gpts, self.d_vid, alive, self.d_eidx, self.d_efw, self.ib,
-                          self.d_omega, self.kb, self.d_none3 if bval is None else bval, self.d_lidx, self.d_lzi, y,
-                          y, outv, self.wp.vec3(*self.launch_dir), self.W],
-                  device=self.dev)
-
-    # -------------------------------------------------------------- slabs
     # With the turns at points the voxels are in slabs along one axis (_slabs), and a step goes
     # slab by slab, in place: forward, slab n's landings are gathered (the shift) while slab n - 1
     # is turned; backward, slab n is turned while slab n - 1's states gather from the landings of
     # n - 2 .. n.  Every slab is as thick as a step reaches, so nothing is read after it is
     # overwritten, and the landings' buffer is a ring of W rows (3 slabs; landing l in row l % W)
     # instead of all Lt of them: the same arithmetic, a third less memory.
-    def _landings(self):
-        """The landings' buffer: (W, kb^3) vec10, zeroed (W = Lt without slabs)."""
-        return self._vec10(self.W)
-
     def _vslab(self, n):
         return (0, self.Nv) if n is None else (int(self.vslab[n]), int(self.vslab[n + 1]))
 
     def _pslab(self, n):
         return (0, self.P) if n is None else (int(self.pslab[n]), int(self.pslab[n + 1]))
-
-    def _ring_zero(self, n):
-        """Slab n's landings zeroed in the ring (all of the buffer without slabs)."""
-        if self.NS == 1:
-            self.ybuf.zero_()
-            return
-        l0, l1 = int(self.lslab[n]), int(self.lslab[n + 1])
-        if l1 > l0:
-            self.wp.launch(self.K.ring_zero_k, dim=(l1 - l0, self.ybuf.shape[1]), inputs=[self.ybuf, l0, self.W],
-                           device=self.dev)
-
-    def _fwd_shift(self, x, alive, n=None):
-        l0, l1 = (0, self.Lt) if n is None else (int(self.lslab[n]), int(self.lslab[n + 1]))
-        if l1 > l0:
-            self.wp.launch(self.K.fwd_shift_k, dim=(l1 - l0, self.k3),
-                           inputs=[self.d_lperm[l0:l1], self.d_ldir, self.d_lvox, self.d_lzi, self.ib, x, self.d_eidx,
-                                   self.d_vid, alive, self.d_vijk, self.d_gptr, self.d_land, self.d_A, self.d_cptr,
-                                   self.d_cell, self.kb, self.ybuf, self.W], device=self.dev)
-
-    def _bwd_shift(self, g, gn, alive, tgrid, n=None):
-        p0, p1 = self._pslab(n)
-        if p1 > p0:
-            self.wp.launch(self.K.bwd_shift_k, dim=(p1 - p0, self.k3),
-                           inputs=[self.d_edir[p0:p1], self.d_evox[p0:p1], self.d_vijk, self.d_vid, alive, tgrid,
-                                   self.d_gptr, self.d_land, self.d_AT, self.d_amass, self.d_cptr, self.d_cell, self.kb,
-                                   self.d_lidx, self.ybuf, gn[p0:p1], self.W], device=self.dev)
-
-    def _density(self, alive, C, tgrid, sign, rho, n=None):
-        p0, p1 = self._pslab(n)
-        if p1 > p0:
-            self.wp.launch(self.K.density_k, dim=(p1 - p0, self.k3),
-                           inputs=[self.d_edir[p0:p1], self.d_evox[p0:p1], self.d_vijk, self.d_vid, alive, tgrid,
-                                   self.d_gptr, self.d_land, self.d_cptr, self.d_cell, self.d_Wc, self.d_Bc, self.kb,
-                                   self.d_lidx, C[p0:p1], self.ybuf, float(sign), rho, self.W], device=self.dev)
-
-    def _fwd_core(self, x, xn, alive, prof=None):
-        """A step's shift and turn, x into xn (in place if the same), slab by slab."""
-        if self.NS == 1:
-            self._fwd_shift(x, alive)
-            self._tick(prof, "shift")
-            self._fwd_turn(xn)
-            self._tick(prof, "turn")
-            return
-        for n in range(self.NS + 1):
-            if n < self.NS:
-                self._fwd_shift(x, alive, n)
-                self._tick(prof, "shift")
-            if n:
-                self._fwd_turn(xn, n - 1)
-                self._tick(prof, "turn")
-
-    def _bwd_core(self, g, gn, alive, tgrid, prof=None):
-        """A backward step's turn and shift, g into gn (in place if the same), slab by slab."""
-        if self.NS == 1:
-            self._bwd_turn(g, alive, tgrid)
-            self._tick(prof, "turn")
-            self._bwd_shift(g, gn, alive, tgrid)
-            self._tick(prof, "shift")
-            return
-        for n in range(self.NS + 1):
-            if n < self.NS:
-                self._bwd_turn(g, alive, tgrid, n)
-                self._tick(prof, "turn")
-            if n:
-                self._bwd_shift(g, gn, alive, tgrid, n - 1)
-                self._tick(prof, "shift")
-
-    def _launch_turn(self, alive, bval, x):
-        """The launches' walkers into their landings and their first turn, into x."""
-        for n in [None] if self.NS == 1 else range(self.NS):
-            self._ring_zero(n)
-            self._launch(self.K.FORWARD, alive, bval=bval, n=n)
-            self._fwd_turn(x, n)
-
-    def _finish_core(self, alive, C, g, tgrid, sign, rho, reach=None):
-        """From a forward's walkers summed (C) and its backward (g): sign x the bundle density into
-        rho and, given ``reach``, each launch voxel's walkers' worth into it -- slab by slab."""
-        if self.NS == 1:
-            self._bwd_turn(g, alive, tgrid)
-            if reach is not None:
-                self._launch(self.K.REACH, alive, outv=reach)
-            self._density(alive, C, tgrid, sign, rho)
-            return
-        for n in range(self.NS + 1):
-            if n < self.NS:
-                self._bwd_turn(g, alive, tgrid, n)
-                if reach is not None:
-                    self._launch(self.K.REACH, alive, outv=reach, n=n)
-            if n:
-                self._density(alive, C, tgrid, sign, rho, n - 1)
-
-    def _tick(self, prof, key):
-        # profiling one step: wait for the device, add the time since the last tick to prof[key]
-        if prof is not None:
-            self.wp.synchronize_device(self.dev)
-            now = time.perf_counter()
-            if key:
-                prof[key] = prof.get(key, 0.0) + now - prof["_t"]
-            prof["_t"] = now
-
-    def _profile_line(self, what, prof, step):
-        parts = [f"{k} {1e3 * v:.1f} ms" for k, v in prof.items() if k != "_t"]
-        log.info("  %s: step %d kernel by kernel (synchronized): %s", what, step, ", ".join(parts))
-
-    def _fwd_step(self, x, xn, C, alive, red, prof=None, ex=None, vis=None, conn=None, vn=None):
-        """One step from x into xn; C += xn and red = its walkers, or (C None) xn's walkers leaving
-        the white matter into ex (and, given vis, per voxel into it).  ``conn`` (g, threshold, cred):
-        before the sum, xn's expected arrivals under the importance g into cred, a bin's walkers
-        dropped where theirs are below the threshold (Galerkin.connect).  ``vn`` (P, kb^3): += each bin's
-        |xn| (the norm of its coefficients), the visits a backward's pruning is bounded by."""
-        wp, K, dev = self.wp, self.K, self.dev
-        self._tick(prof, None)
-        red.zero_()
-        self._fwd_core(x, xn, alive, prof)
-        if conn is not None:
-            self._connect(xn, *conn)
-            self._tick(prof, "importance")
-        if vn is not None:
-            wp.launch(K.norm_accum_k, dim=(self.P, self.k3), inputs=[xn, vn], device=dev)
-            self._tick(prof, "visits")
-        if C is None:
-            wp.launch(K.mass_k, dim=self.nblk, inputs=[xn, self.k3, self.P * self.k3, self.nblk, 0, red], device=dev)
-            self._exit_tally(xn, alive, ex)
-            if vis is not None:
-                self._visit(xn, vis)
-        else:
-            wp.launch(K.accum_k, dim=self.nblk, inputs=[xn, C, self.k3, self.P * self.k3, self.nblk, 0, red],
-                      device=dev)
-        self._tick(prof, "sum")
-
-    def _connect(self, x, g, thr, cred):
-        """cred = (expected arrivals of x's walkers kept, the same summed in absolute value, of those
-        dropped, the same in absolute value): x . g per bin; a bin's walkers whose |x . g| < thr are
-        dropped (set to 0) -- thr 0: none."""
-        cred.zero_()
-        self.wp.launch(self.K.connect_k, dim=self.nblk, inputs=[x, g, self.k3, self.P * self.k3, self.nblk, float(thr),
-                                                              cred], device=self.dev)
-
-    def _vrows(self, a, v0, v1):
-        """a per-voxel table's rows v0 .. v1 (a placeholder, (1, ...), as it is)."""
-        return a[v0:v1] if a.shape[0] == self.Nv else a
-
-    def _fwd_turn(self, xn, n=None):
-        if self.points:
-            from .geometry import PMF_THRESHOLD
-
-            v0, v1 = self._vslab(n)
-            if v1 <= v0:
-                return
-            r = self._vrows
-            self.wp.launch_tiled(self.k_fwd_fused, dim=(v1 - v0, self.k3),
-                                 inputs=[self.d_vijk[v0:v1], self.d_rows, self.d_sf, self.d_w, float(PMF_THRESHOLD),
-                                         self.d_qorder, self.d_qoff, self.d_qfrac, self.Q, self.d_qw, self.d_phi,
-                                         self.d_lidx[v0:v1], self.d_eidxT[v0:v1], self.d_conep, self.d_conei_f,
-                                         self.ybuf, r(self.d_stopq, v0, v1), self.use_stop,
-                                         r(self.d_stopend, v0, v1), xn, self.d_omega, r(self.d_kpk, v0, v1),
-                                         r(self.d_kpu, v0, v1), self.steer, self.W],
-                                 block_dim=self.fused_block, device=self.dev)
-            return
-        self.wp.launch_tiled(self.k_fwd_turn, dim=(self.Nv, self.k3),
-                             inputs=[self.d_lidx, self.ybuf.f, self.d_vptr, self.d_sperm, self.d_edir, self.d_efw,
-                                     self.ib, self.d_conep, self.d_conei, xn], block_dim=self.K.TURN_BLOCK, device=self.dev)
-
-    def _bwd_turn(self, g, alive, tgrid=None, n=None):
-        if self.points:
-            from .geometry import PMF_THRESHOLD
-
-            if self.stop and tgrid is None:
-                raise ValueError("stop 'interp': the backward turn needs what ending in each voxel is worth (tgrid)")
-            v0, v1 = self._vslab(n)
-            if v1 <= v0:
-                return
-            r = self._vrows
-            self.wp.launch_tiled(self.k_bwd_fused, dim=(v1 - v0, self.k3),
-                                 inputs=[self.d_vijk[v0:v1], self.d_rows, self.d_sf, self.d_w, float(PMF_THRESHOLD),
-                                         self.d_qorder, self.d_qoff, self.d_qfrac, self.Q, self.d_qw, self.d_phi,
-                                         self.d_lidx[v0:v1], self.d_eidxT[v0:v1], self.d_conep, self.d_conei_f,
-                                         alive[v0:v1], g, r(self.d_stopq, v0, v1), self.use_stop,
-                                         self.d_none3 if tgrid is None else tgrid, self.ybuf, self.d_omega,
-                                         r(self.d_kpk, v0, v1), r(self.d_kpu, v0, v1), self.steer, self.W],
-                                 block_dim=self.fused_block, device=self.dev)
-            return
-        if n is not None:
-            raise RuntimeError("galerkin: the tiled turns go over all the voxels at once (no slabs)")
-        self.wp.launch_tiled(self.k_bwd_turn, dim=(self.Nv, self.k3),
-                             inputs=[self.d_eidxT, g.f, self.d_efw, self.ib, alive, self.d_lptr, self.d_ldir,
-                                     self.d_lzi, self.d_conep, self.d_conei, self.ybuf], block_dim=self.K.TURN_BLOCK,
-                             device=self.dev)
-
-    def _bwd_step(self, g, gn, alive, tgrid, prof=None, prune=None):
-        """One step of the importance from g into gn; ``prune`` (vn, threshold, red): then a bin's
-        importance is dropped where |gn| x vn (the all-halves forward's visits there, in norm) is below
-        the threshold, red[0] += that product (a bound on the arrivals it was worth)."""
-        wp, K, dev = self.wp, self.K, self.dev
-        self._tick(prof, None)
-        self._bwd_core(g, gn, alive, tgrid, prof)
-        if prune is not None:
-            vn, thr, red = prune
-            wp.launch(K.bwd_prune_k, dim=self.nblk, inputs=[gn, vn, self.k3, self.P * self.k3, self.nblk, float(thr),
-                                                           red], device=dev)
-            self._tick(prof, "prune")
 
     def _replay(self, graphs, parity, fn, *args):
         """fn(*args), as a CUDA graph replayed after its first (compiling) call."""
@@ -1648,396 +1390,13 @@ class Galerkin:
             graphs[parity] = cap.graph
         wp.capture_launch(graphs[parity])
 
-    # -------------------------------------------------------------- solves
-    def forward(self, alive, bval, what="forward", targets=None, each=None):
-        """The walkers launched from the voxels of ``bval`` (a (X, Y, Z) float32 device array of
-        weights), stepped until those left are below tol of the launched.  Returns None if none
-        launch, else (C: the walkers summed over the steps, (P, kb^3) on the device; where they
-        leave the white matter, (V,); the steps; info).  ``targets``, ``each``: as _forward_from's."""
-        wp, dev = self.wp, self.dev
-        t0 = time.perf_counter()
-        x = self._state()                         # in place: the shift reads it into the landings first
-        ex = wp.zeros(self.shape, dtype=wp.float64, device=dev)
-        self.d_stopend.zero_()                        # (stop "interp": the first turn's stops count too)
-        self._launch_turn(alive, bval, x)             # the launches' first step, then their first turn
-        return self._forward_from(x, ex, alive, what, t0, targets=targets, each=each)
-
-    def forward_from(self, x0, alive, what="forward", keep_sum=True, visits=False, targets=None, conn=None,
-                     vn=None):
-        """As forward, from walkers already in the white matter: ``x0``, a state (P, kb^3) on the
-        device (overwritten: the walkers are stepped in place).  Returns as forward; with
-        ``keep_sum=False`` C is None and no second state is held: where the walkers leave is
-        tallied step by step instead (the same sum, one state less on the device, a kernel more
-        per step), and with ``visits`` the walkers per voxel too (info["visits"], (X, Y, Z): the
-        same as the picture of C, summed step by step).  ``conn``, ``vn``: as _forward_from's."""
-        t0 = time.perf_counter()
-        ex = self.wp.zeros(self.shape, dtype=self.wp.float64, device=self.dev)
-        self.d_stopend.zero_()
-        vis = None
-        if visits and not keep_sum:
-            vis = self.wp.zeros(self.Nv, dtype=self.wp.float32, device=self.dev)
-            if self.d_ones is None:
-                self.d_ones = self.wp.array(np.ones((self.P, 1), np.float32), dtype=self.wp.float32,
-                                            device=self.dev)
-        out = self._forward_from(x0, ex, alive, what, t0, keep_sum, vis, targets, conn, vn)
-        if vis is not None and out is not None:
-            vol = np.zeros(self.shape, np.float32)
-            vol[tuple(self.ijk.T)] = np.maximum(vis.numpy(), 0)
-            out[3]["visits"] = vol
-        return out
-
-    def _exits(self, ex):
-        """Where a solve's walkers ended, (V,): leaving the domain (ex) and, with stop "interp", stopping
-        at points inside it."""
-        out = ex.numpy().ravel()
-        if self.stop:
-            out[self.lin] += self.d_stopend.numpy()
-        return out
-
-    def _exit_tally(self, x, alive, ex):
-        self.wp.launch(self.K.exit_tally_k, dim=(self.P, self.k3),
-                       inputs=[x, self.d_edir, self.d_evox, self.d_vijk, self.d_vid, alive, self.d_gptr, self.d_amass,
-                               self.d_cptr, self.d_cell, self.kb, ex], device=self.dev)
-
-    def _visit(self, x, vis):
-        self.wp.launch(self.K.voxel_sum_k, dim=(self.P, self.k3), inputs=[x, self.d_evox, self.d_ones, 0, vis],
-                       device=self.dev)
-
-    def _arrived(self, ex, C, alive, targets):
-        """The walkers that have ended so far in each of ``targets`` ((label, (V,) weights) pairs): where
-        they left (ex, and the points they stopped at) or, given C (their sum over the steps so far),
-        where C's leave in their next step."""
-        sc = ex
-        if C is not None:
-            sc = self.wp.clone(ex)
-            self._exit_tally(C, alive, sc)
-        out = self._exits(sc)
-        return [float(out @ tv) for _, tv in targets]
-
-    def _subnormal_text(self, x):
-        """Verbose: how many of a state's nonzero coefficients are subnormal floats (below 1.2e-38)."""
-        red = self.wp.zeros(2, dtype=self.wp.float64, device=self.dev)
-        self.wp.launch(self.K.subnormals_k, dim=self.nblk, inputs=[x, self.k3, self.P * self.k3, self.nblk, red],
-                       device=self.dev)
-        nz, sb = red.numpy()
-        return (f"; subnormal: {sb / max(nz, 1.0):.1e} of the nonzero coefficients "
-                f"({nz / (10.0 * self.P * self.k3):.0%} nonzero)")
-
-    def _log_arrivals(self, what, targets, hist, final, nsteps, info):
-        """Per target: the step (of those logged) from which on each of ARRIVAL_SHARES of its final
-        arrivals had come (the coefficients are signed: the tally can overshoot before it settles)."""
-        rows = []
-        logged = [n for n, _ in hist]
-        every = f"~{np.diff(logged).mean():.0f}" if len(logged) > 1 else "?"
-        for i, (label, _) in enumerate(targets):
-            fin = final[i]
-            by = []
-            for q in ARRIVAL_SHARES:                # the logged step from which on they stay at the share
-                below = [j for j, (_, a) in enumerate(hist) if not a[i] >= q * fin]
-                by.append(hist[below[-1] + 1][0] if below and below[-1] + 1 < len(hist) else
-                          (hist[0][0] if not below else nsteps))
-            rows.append(dict(target=label, arrived=fin, steps_by_share=dict(zip(map(str, ARRIVAL_SHARES), by)),
-                             logged_at=logged))
-            log.info("  %s: %.4g arrived in %s; %s of them by step %s (of %d; logged every %s steps)", what, fin,
-                     label, "/".join(f"{100 * q:g}%" for q in ARRIVAL_SHARES), "/".join(str(b) for b in by), nsteps,
-                     every)
-        info["arrivals"] = rows
-
-    def _forward_from(self, x, ex, alive, what, t0, keep_sum=True, vis=None, targets=None, conn=None, vn=None,
-                      each=None):
-        """The stepping of forward and forward_from.  ``targets``: (label, (V,) weights) pairs whose
-        arrivals (walkers ending there, weighted) are logged on each progress line and, at the end,
-        the steps by which ARRIVAL_SHARES of them had come.  ``conn`` (g, until, prune): the
-        walkers' importance (a state, the backward of where they may end, known first): their
-        expected arrivals x . g are tallied each step; until "ends": the solve stops when those still
-        to come (in absolute value, bin by bin) are below tol x those expected at the start; prune
-        > 0: a bin's walkers are dropped when theirs are below prune x those expected.  ``vn``
-        (P, kb^3) float32, zeroed: each bin's walkers summed over the steps in norm (|x| per step), the
-        first state's too.  ``each(n, x, C, left)``: called after the first state (n = 1) and after
-        every step (n: the steps so far, the launch's first; x: the walkers, C: their sum so far;
-        left: the walkers still in the white matter, of those launched); the solve's movie frames
-        are then its to record."""
-        wp, K, dev, cfg = self.wp, self.K, self.dev, self.cfg
-        targets = [(lab, np.asarray(tv, np.float64).ravel()) for lab, tv in (targets or ()) if np.any(tv)]
-        hist = []
-        C = self._state() if keep_sum else None
-        red = wp.zeros(1, dtype=wp.float64, device=dev)
-        if keep_sum:
-            wp.launch(K.accum_k, dim=self.nblk, inputs=[x, C, self.k3, self.P * self.k3, self.nblk, 0, red], device=dev)
-        else:
-            wp.launch(K.mass_k, dim=self.nblk, inputs=[x, self.k3, self.P * self.k3, self.nblk, 0, red], device=dev)
-            self._exit_tally(x, alive, ex)
-            if vis is not None:
-                self._visit(x, vis)
-        if vn is not None:
-            wp.launch(K.norm_accum_k, dim=(self.P, self.k3), inputs=[x, vn], device=dev)
-        m1 = float(red.numpy()[0])
-        info = dict(steps=1, converged=True, launched_mass=m1)
-        imp = None
-        if conn is not None:
-            g, until, prune = conn
-            cred = wp.zeros(4, dtype=wp.float64, device=dev)
-            self._connect(x, g, 0.0, cred)
-            e0 = float(cred.numpy()[0])
-            imp = dict(g=g, until=until, prune=float(prune), expected=e0, thr=float(prune) * abs(e0), cred=cred,
-                       to_come=e0, to_come_abs=float(cred.numpy()[1]), dropped=0.0, dropped_abs=0.0)
-            info["importance"] = dict(until=until, prune=float(prune), expected_arrivals=e0)
-        if not m1 > 0:
-            exits = self._exits(ex)
-            if exits.sum() <= 0:
-                log.info("  %s: no walkers launched", what)
-                return None
-            return C, exits, 1, info
-        if imp is not None and imp["until"] == "ends":
-            log.info("  %s: %.4g walkers in the white matter after their first step (%s), %.4g arrivals expected; "
-                     "stepping until fewer than %g of those are to come%s", what, m1, _secs(time.perf_counter() - t0),
-                     imp["expected"], cfg.tol, f", dropping a bin's walkers below {imp['prune']:g} of them"
-                     if imp["prune"] else "")
-        else:
-            log.info("  %s: %.4g walkers in the white matter after their first step (%s); stepping until fewer than "
-                     "%g of them are left%s", what, m1, _secs(time.perf_counter() - t0), cfg.tol,
-                     f", dropping a bin's walkers below {imp['prune']:g} of the {imp['expected']:.4g} expected arrivals"
-                     if imp is not None and imp["prune"] else "")
-        movie = self.movie if each is None else None
-        if movie is not None:
-            movie.begin("forward", what)
-            movie.add(1, self._picture(x, False))
-        if each is not None:
-            each(1, x, C, 1.0)
-        graphs = {0: None, 1: None}
-        left, n = 1.0, 1
-        by_ends = imp is not None and imp["until"] == "ends"
-        prog = _Progress(what, self.log_every, tol=cfg.tol,
-                         **(dict(label="arrivals to come {:.1e} of those expected") if by_ends else {}))
-        cconn = None if imp is None else (imp["g"], imp["thr"], imp["cred"])
-
-        cur = [x]                                     # (the state, for the progress lines; let go with x)
-
-        def extra(step):
-            txt = ""
-            if targets:
-                arr = self._arrived(ex, C, alive, targets)
-                hist.append((step, arr))
-                txt += "; arrived " + ", ".join(f"{lab} {a:.4g}" for (lab, _), a in zip(targets, arr))
-            if imp is not None:
-                e = abs(imp["expected"]) or 1.0
-                txt += (f"; walkers left {left_mass[0]:.1e}" if by_ends else
-                        f"; arrivals to come {imp['to_come_abs'] / e:.1e} of those expected")
-                if imp["prune"]:
-                    txt += f", dropped {imp['dropped_abs'] / e:.1e} of them"
-            if self.verbose:
-                txt += self._subnormal_text(cur[0])
-            return txt
-
-        left_mass = [1.0]
-
-        while True:
-            if n >= cfg.max_steps:
-                info["converged"] = False
-                break
-            if self.verbose and n in PROFILE_STEPS:      # the time per kernel: early (few bins active) and later
-                prof = {}
-                self._fwd_step(x, x, C, alive, red, prof, None if keep_sum else ex, vis, cconn, vn)
-                self._profile_line(what, prof, n + 1)
-            else:
-                self._replay(graphs, 0, self._fwd_step, x, x, C, alive, red, None, None if keep_sum else ex, vis,
-                             cconn, vn)
-            n += 1
-            left = left_mass[0] = float(red.numpy()[0]) / m1
-            if imp is not None:
-                kept, kept_abs, dr, dr_abs = (float(v) for v in imp["cred"].numpy())
-                imp.update(to_come=kept, to_come_abs=kept_abs, dropped=imp["dropped"] + dr,
-                           dropped_abs=imp["dropped_abs"] + dr_abs)
-                if by_ends:
-                    left = kept_abs / (abs(imp["expected"]) or 1.0)
-            if not np.isfinite(left):
-                raise RuntimeError(f"{what}: the walkers' mass is not finite (step {n})")
-            prog.step(n, left, extra)
-            if each is not None:
-                each(n, x, C, left)
-            if movie is not None and movie.want(n):
-                movie.add(n, self._picture(x, False), f", walkers left {left:.1e}")
-            if left < cfg.tol:
-                break
-        if movie is not None:
-            movie.end()
-        del x, cur[:]
-        if keep_sum:
-            self._exit_tally(C, alive, ex)
-        exits = self._exits(ex)
-        if targets:
-            final = [float(exits @ tv) for _, tv in targets]
-            self._log_arrivals(what, targets, hist + [(n, final)], final, n, info)
-        if imp is not None:
-            e = abs(imp["expected"]) or 1.0
-            info["importance"].update(to_come=imp["to_come"], to_come_abs=imp["to_come_abs"], dropped=imp["dropped"],
-                                      dropped_abs=imp["dropped_abs"], walkers_left=left_mass[0])
-            log.info("  %s: of the %.4g arrivals expected, %.1e still to come at the last step%s", what,
-                     imp["expected"], imp["to_come_abs"] / e,
-                     f", {imp['dropped_abs'] / e:.1e} dropped with their walkers ({imp['dropped'] / e:.1e} signed)"
-                     if imp["prune"] else "")
-        sec = time.perf_counter() - t0
-        info.update(steps=n, remaining=left, seconds=round(sec, 2), ms_per_step=round(1e3 * sec / n, 2))
-        log.info("  %s: %d steps in %s (%.1f ms/step); %.3g walkers left the white matter", what, n, _secs(sec),
-                 1e3 * sec / n, exits.sum())
-        if not info["converged"]:
-            log.warning("%s: %.1e of the walkers still in the white matter after %d steps (--galerkin-max-steps); "
-                        "they may circulate where they rarely leave", what, left, n)
-        return C, exits, n, info
-
-    def backward(self, alive, tgrid, nsteps, what="backward", prune=None, converge=None, preview=None):
-        """The importance of each state (P, kb^3): what a walker there is worth at the end
-        (``tgrid``: (X, Y, Z) float32 on the device, per voxel it may leave into) within
-        ``nsteps`` steps -- the forward's transpose.  ``prune`` (vn, share, expected): each step drops
-        a bin's importance where |g| x vn (P, kb^3: a forward's visits there, summed over its steps in
-        norm) is below share x expected (that forward's arrivals here); what it was worth to that
-        forward is at most the sum of those products (logged; info["prune"]).  ``converge`` (a tolerance):
-        instead stop, within ``nsteps``, once the importance's fODF-weighted sum over the white matter
-        grew by less than ``converge`` x itself over the last CONVERGE_EVERY steps.  ``preview`` (g ->
-        volume): the bundle so far from the importance at a step, drawn below it in the movie.  Returns
-        (g, info)."""
-        t0 = time.perf_counter()
-        g = self._state()                    # in place: the turn reads it into the landings first
-        graphs = {0: None, 1: None}
-        pr = None
-        if prune is not None:
-            vn, share, expected = prune
-            pr = (vn, float(share) * float(expected), self.wp.zeros(1, dtype=self.wp.float64, device=self.dev))
-        if converge is None:
-            log.info("  %s: %d steps (as many as the forward took)%s", what, nsteps,
-                     f", dropping a bin's importance below {prune[1]:g} of the {prune[2]:.4g} arrivals" if pr else "")
-        else:
-            log.info("  %s: until its importance grows by less than %g of itself in %d steps (at most %d steps)",
-                     what, converge, CONVERGE_EVERY, nsteps)
-        prog = _Progress(what, self.log_every, total=None if converge is not None else nsteps,
-                         tol=converge, label="importance grew {:.1e} of itself lately")
-        tot_prev, settled = None, False
-        movie = self.movie
-        if movie is not None:
-            movie.begin("backward", what, total=None if converge is not None else nsteps)
-        for it in range(nsteps):
-            if self.verbose and it + 1 in PROFILE_STEPS:
-                prof = {}
-                self._bwd_step(g, g, alive, tgrid, prof, pr)
-                self._profile_line(what, prof, it + 1)
-            else:
-                self._replay(graphs, 0, self._bwd_step, g, g, alive, tgrid, None, pr)
-            grew = None
-            if converge is not None and (it + 1) % CONVERGE_EVERY == 0:
-                tot = float(self._picture(g, True).sum(dtype=np.float64))
-                if tot_prev is not None:
-                    grew = abs(tot - tot_prev) / max(abs(tot), 1e-300)
-                    settled = tot > 0 and grew < converge
-                tot_prev = tot
-            if it % 16 == 15 or self.verbose:
-                self.wp.synchronize_device(self.dev)       # so that the progress lines tell the truth
-                prog.step(it + 1, left=grew, extra=(lambda _n: self._subnormal_text(g)) if self.verbose else None)
-            if movie is not None and (movie.want(it + 1) or (preview is not None and it + 1 == nsteps)):
-                rows = [("backward", self._picture(g, True))]       # (the last step too: the bundle itself)
-                if preview is not None:
-                    rows.append(("sofar", preview(g)))
-                movie.add_rows(it + 1, rows)
-            if settled:
-                nsteps = it + 1
-                break
-        self.wp.synchronize_device(self.dev)
-        if converge is not None and not settled:
-            log.warning("  %s: importance still growing after %d steps (max_steps)", what, nsteps)
-        if movie is not None:
-            movie.end()
-        sec = time.perf_counter() - t0
-        info = dict(steps=nsteps, seconds=round(sec, 2), ms_per_step=round(1e3 * sec / max(nsteps, 1), 2))
-        if pr is not None:
-            dropped = float(pr[2].numpy()[0])
-            info["prune"] = dict(share=float(prune[1]), expected_arrivals=float(prune[2]), dropped_bound=dropped)
-            log.info("  %s: importance dropped worth at most %.1e of the %.4g arrivals", what,
-                     dropped / max(abs(float(prune[2])), 1e-300), float(prune[2]))
-        log.info("  %s: %d steps in %s (%.1f ms/step)", what, nsteps, _secs(sec), 1e3 * sec / max(nsteps, 1))
-        return g, info
-
-    def _finish(self, alive, C, g, tgrid, bval, sign):
-        """From a forward (C) and its backward (g): per launch voxel, its walkers' worth (V,);
-        and sign x the bundle density of the walkers into self.rho."""
-        wp, dev = self.wp, self.dev
-        t0 = time.perf_counter()
-        reach = wp.zeros(self.shape, dtype=wp.float64, device=dev)
-        self._finish_core(alive, C, g, tgrid, sign, self.rho, reach)
-        out = reach.numpy().ravel()
-        log.info("  ends and bundle density in %s", _secs(time.perf_counter() - t0))
-        return out
-
-    def _preview(self, alive, C, g, tgrid, bval, sign, kind, good):
-        """The bundle so far, mid-solve: _finish on a forward's walkers summed so far (C) and its
-        backward's importance so far (g), added to the finished pairs' density (self.rho, untouched)
-        in a copy.  Returns (the density per voxel, (X, Y, Z) float32 >= 0; the expected streamlines:
-        ``good``, the finished pairs', and this pair's so far, from its launch voxels ``kind``)."""
-        wp, K, dev = self.wp, self.K, self.dev
-        if self.rho_tmp is None:
-            self.rho_tmp = wp.empty_like(self.rho)
-        wp.copy(self.rho_tmp, self.rho)
-        reach = wp.zeros(self.shape, dtype=wp.float64, device=dev)
-        self._finish_core(alive, C, g, tgrid, sign, self.rho_tmp, reach)
-        vox = wp.zeros(self.Nv, dtype=wp.float64, device=dev)
-        wp.launch(K.rho_voxels_k, dim=self.Nv, inputs=[self.rho_tmp, vox], device=dev)
-        vol = np.zeros(self.V, np.float32)
-        vol[self.lin] = np.clip(vox.numpy(), 0, None)
-        expected = float(good.sum() + sign * (kind * reach.numpy().ravel()).sum())
-        return vol.reshape(self.shape), expected
-
-    def _pair(self, alive, bval, tgrid, tv, what, sign, kind, good, sol, pairs_done):
-        """A forward and its backward together, a step of each in turn: the same solves as forward,
-        then backward with as many steps as the forward took (a step of the backward per step of the
-        forward, the rest once it is done), and the bundle so far (_preview) at any step: drawn in
-        the live view (``sol``, a _LiveSolve) and the movie (three rows a frame: the walkers, the
-        importance, the bundle so far).  Returns (forward's result, or None; g; the backward's info)."""
-        t0 = time.perf_counter()
-        g = self._state()
-        graphs = {0: None, 1: None}
-        nb = [0]
-        movie = self.movie
-        if movie is not None:
-            movie.begin("interleaved", what)
-
-        def back_to(n):
-            while nb[0] < n:
-                self._replay(graphs, 0, self._bwd_step, g, g, alive, tgrid, None, None)
-                nb[0] += 1
-
-        def each(n, x, C, left):
-            back_to(n)
-            if sol is not None:
-                sol.at(pairs_done, n, left, lambda: self._preview(alive, C, g, tgrid, bval, sign, kind, good))
-                self.live_view.update(sol)
-            if movie is not None and (n == 1 or movie.want(n)):
-                so_far, _ = self._preview(alive, C, g, tgrid, bval, sign, kind, good)
-                movie.add_rows(n, [("forward", self._picture(x, False)), ("backward", self._picture(g, True)),
-                                   ("sofar", so_far)], f", walkers left {left:.1e}")
-
-        fw = self.forward(alive, bval, what + " forward and backward together", targets=[("partner ROIs", tv)],
-                          each=each)
-        if fw is not None:
-            back_to(fw[2])              # (a forward with no walkers left after its launch: no step called each)
-            self.wp.synchronize_device(self.dev)
-            if movie is not None:
-                movie.tail = [("visits", self._picture(fw[0], False)), ("backward", self._picture(g, True))]
-        if movie is not None:
-            movie.end()
-        sec = time.perf_counter() - t0
-        return fw, g, dict(steps=nb[0], interleaved=True, seconds=round(sec, 2))
-
-    def launched(self, alive):
-        """Per voxel next to the white matter: the walkers launched from it.  (V,)."""
-        out = self.wp.zeros(self.shape, dtype=self.wp.float64, device=self.dev)
-        self._launch(self.K.LAUNCHED, alive, outv=out)
-        return out.numpy().ravel()
-
     # -------------------------------------------------------------- seeded walkers
     def seeded(self, seeds, targets, allowed=None, weights=None, both=True, what="seeds", density=False):
         """Walkers started at points inside the white matter, as a seeded tracker starts them.
 
         ``seeds``: (n, 3) voxel coordinates (voxel centers at integers).  Each seed heads m with
-        probability f(m) w(m) / (the sum over its allowed directions), f its bin's fODF (the turn's
-        weights); ``allowed``: an (n, M) bool of the directions a seed may start in (default all
+        probability f(m) w(m) / (the sum over its allowed directions), f its voxel's fODF (the turn's
+        weights; with points, the fODF at the seed itself); ``allowed``: an (n, M) bool of the directions a seed may start in (default all
         with fODF).  ``weights``: per seed (default 1).  ``targets``: a list of (X, Y, Z) masks of
         voxels a walker may leave the white matter into.
 
@@ -2052,32 +1411,31 @@ class Galerkin:
         check:  (T,) |ends from the backward solves - ends counted by the forward| / the latter;
         seeds_used, steps, info.
         One forward solve (from all the seeds: it sets how many steps the backward ones take) and
-        one backward solve per target; each holds one state on the device (the forward tallies
-        where its walkers leave step by step), so seeds fit where a bundle (two) may not.
+        one backward solve per target (mpat.channels.Batch, a channel each, one at a time); each
+        holds one state on the device (the forward tallies where its walkers leave step by step),
+        so seeds fit where a bundle (two) may not.
         ``density``: one more forward, from both halves of every seed at once (the first heading
         and its reverse), its walkers tallied per voxel step by step (still one state):
         visits: (X, Y, Z) its expected step starts per voxel (times the step: path length; the seed
                 counts once per half);
         ends_both: (T,) its walkers ending in each target, counted forward (= ends + ends_reverse
                 up to tol)."""
-        wp, dev, dirs = self.wp, self.dev, self.dirs
+        from .channels import Batch
+
+        dirs = self.dirs
         seeds = np.asarray(seeds, np.float64).reshape(-1, 3)
         n = len(seeds)
         weights = np.ones(n) if weights is None else np.asarray(weights, np.float64)
-        g = seeds + 0.5                                 # the bins' frame: voxel i spans [i, i + 1)
+        g = seeds + 0.5                                 # the voxels' frame: voxel i spans [i, i + 1)
         vox = np.floor(g).astype(np.int64)
         ok = np.all((vox >= 0) & (vox < np.asarray(self.shape)), axis=1)
         vid = self.d_vid.numpy()
         dv = np.full(n, -1, np.int64)
         dv[ok] = vid[tuple(vox[ok].T)]
         use = dv >= 0
-        kb = self.kb
-        gb = np.floor(g * kb).astype(np.int64)
-        bsub = gb - vox * kb
-        sbin = (bsub[:, 0] * kb + bsub[:, 1]) * kb + bsub[:, 2]
-        phi = basis(g * kb - gb)                        # (n, 10): a point seed's coefficients per unit weight
+        phi = basis(g - vox)                            # (n, 10): a point seed's coefficients per unit weight
         eidx = self.d_eidx.numpy()                       # (M, Nv)
-        efw = self.d_efw.numpy()                         # (P, 1 or kb^3)
+        efw = self.d_efw.numpy()[:, 0]                   # (P,)
         rev = dirs.rev
         fpt = None
         if self.points:                                  # points: the fODF at the seed itself (as DIPY)
@@ -2090,7 +1448,7 @@ class Galerkin:
             m = np.flatnonzero(ps >= 0)
             if allowed is not None:
                 m = m[np.asarray(allowed[k], bool)[m]]
-            if fpt is not None:          # directions with fODF at the seed but no state (none at the bin's points)
+            if fpt is not None:          # directions with fODF at the seed but no state (none at the voxel's points)
                 al = np.ones(dirs.M, bool) if allowed is None else np.asarray(allowed[k], bool)
                 tot = float(fpt[k][al].sum())
                 if tot > 0:
@@ -2098,7 +1456,7 @@ class Galerkin:
             if not len(m):
                 use[k] = False
                 continue
-            fw = (fpt[k, m] if fpt is not None else efw[ps[m], sbin[k] * self.ib]).astype(np.float64)
+            fw = (fpt[k, m] if fpt is not None else efw[ps[m]]).astype(np.float64)
             if not fw.sum() > 0:
                 use[k] = False
                 continue
@@ -2109,21 +1467,17 @@ class Galerkin:
         if not sid:
             raise ValueError(f"{what}: no seed in the white matter with a direction to start in")
         sid, pst, pre, prob = map(np.concatenate, (sid, pst, pre, prob))
-        sb = sbin[sid]
         log.info("%s: %d of %d seeds in the white matter, %d starting states; %d target(s)", what, int(use.sum()), n,
                  len(sid), len(targets))
-        x0 = np.zeros((self.P, self.k3, 10), np.float32)
-        np.add.at(x0, (pst, sb), (prob[:, None] * phi[sid]).astype(np.float32))
-        alive = self._alive(np.zeros(self.V, bool))
-        self.ybuf = self._landings()
+        x0 = np.zeros((self.P, 10), np.float32)
+        np.add.at(x0, pst, (prob[:, None] * phi[sid]).astype(np.float32))
+        bt = Batch(self, 1)
         try:
-            xd = wp.array(x0, dtype=self.K.vec10, device=dev)
+            _, exits, nsteps, inf_f = bt.forward(x0=bt.state(x0), what=what + " forward", keep_sum=False)
             del x0
-            fw_ = self.forward_from(xd, alive, what + " forward", keep_sum=False)
-            if fw_ is None:
+            if inf_f[0] is None:
                 raise ValueError(f"{what}: no walkers")
-            _, exits, nsteps, inf_f = fw_
-            del xd
+            exits, nsteps, inf_f = exits[0], int(nsteps[0]), inf_f[0]
             T = len(targets)
             vals = np.zeros((T, len(sid)))
             rvals = np.zeros((T, len(sid)))
@@ -2131,36 +1485,34 @@ class Galerkin:
             for t, tm in enumerate(targets):
                 tm = np.asarray(tm, np.float32)
                 fwd_ends[t] = float((exits * tm.ravel()).sum())
-                gg, ib_ = self.backward(alive, self._grid(tm), nsteps, f"{what} backward {t + 1}/{T}")
-                gh = gg.numpy().reshape(self.P, self.k3, 10)
+                gg, ib_ = bt.backward(bt.grids([tm]), [nsteps], f"{what} backward {t + 1}/{T}")
+                gh = gg.numpy().reshape(self.P, 10)
                 del gg
-                vals[t] = np.einsum("ij,ij->i", gh[pst, sb].astype(np.float64), phi[sid])
+                vals[t] = np.einsum("ij,ij->i", gh[pst].astype(np.float64), phi[sid])
                 have = pre >= 0
-                rvals[t, have] = np.einsum("ij,ij->i", gh[pre[have], sb[have]].astype(np.float64), phi[sid[have]])
+                rvals[t, have] = np.einsum("ij,ij->i", gh[pre[have]].astype(np.float64), phi[sid[have]])
                 del gh
-                info_b.append(ib_)
+                info_b.append(ib_[0])
             visits = ends_both = None
             if density:
-                xb = np.zeros((self.P, self.k3, 10), np.float32)
-                np.add.at(xb, (pst, sb), (prob[:, None] * phi[sid]).astype(np.float32))
+                xb = np.zeros((self.P, 10), np.float32)
+                np.add.at(xb, pst, (prob[:, None] * phi[sid]).astype(np.float32))
                 have = pre >= 0
-                np.add.at(xb, (pre[have], sb[have]), (prob[have, None] * phi[sid[have]]).astype(np.float32))
-                xd = wp.array(xb, dtype=self.K.vec10, device=dev)
+                np.add.at(xb, pre[have], (prob[have, None] * phi[sid[have]]).astype(np.float32))
+                _, exits2, _, inf_d = bt.forward(x0=bt.state(xb), what=what + " forward, both halves",
+                                                 keep_sum=False, visits=True)
                 del xb
-                fw2 = self.forward_from(xd, alive, what + " forward, both halves", keep_sum=False, visits=True)
-                if fw2 is not None:
-                    _, exits2, _, inf_d = fw2
-                    visits = inf_d.pop("visits", None)
-                    ends_both = np.array([float((exits2 * np.asarray(tm, np.float32).ravel()).sum())
+                if inf_d[0] is not None:
+                    visits = inf_d[0].pop("visits", None)
+                    ends_both = np.array([float((exits2[0] * np.asarray(tm, np.float32).ravel()).sum())
                                           for tm in targets])
-                del xd
         finally:
-            self.ybuf = None
+            bt.release()
         ends = vals @ prob
         seed_ends = np.zeros((n, len(targets)))
         np.add.at(seed_ends, sid, (vals * prob).T)
         out = dict(ends=ends, ends_reverse=rvals @ prob, seed_ends=seed_ends, seeds_used=int(use.sum()),
-                   steps=int(nsteps),
+                   steps=nsteps,
                    check=np.abs(ends - fwd_ends) / np.maximum(fwd_ends, 1e-300),
                    info=dict(forward=inf_f, backward=info_b, seed_mass_without_state=lost_mass))
         if both:
@@ -2172,167 +1524,21 @@ class Galerkin:
         return out
 
     # -------------------------------------------------------------- bundles
-    def bundle(self, spec):
+    def bundle(self, spec, max_batch=None):
         """One bundle: ``spec`` as mpat.afq.bundle_specs gives it (name; include, a list of
-        masks; exclude, start, end: masks or None).  Returns a TransportResult.
+        masks; exclude, start, end: masks or None).  Returns a TransportResult
+        (mpat.channels.bundles: its rounds -- avoid set x end kind -- as channels of a batch, as
+        many as fit on the device or ``max_batch``; 1: one round after the other).
 
         Optional, to launch walkers from one end only: ``launch``, a mask (walkers are launched only
         from the end voxels in it, e.g. ``end``; the bundle is then the walkers launched there that
         end in the other end, not both ways), and ``launch_dir``, a vector in voxel axes (walkers
         are launched only in the directions with a positive component along it)."""
-        def flat(m):
-            return None if m is None else np.asarray(m, bool).ravel()
+        from . import channels
 
-        ld = spec.get("launch_dir")
-        self.launch_dir = (0.0, 0.0, 0.0) if ld is None else tuple(float(v) for v in ld)
-        try:
-            return self._bundle(spec, flat, flat(spec.get("launch")))
-        finally:
-            self.launch_dir = (0.0, 0.0, 0.0)
-
-    def _bundle(self, spec, flat, only):
-        wp, dev, dirs, V = self.wp, self.dev, self.dirs, self.V
-        t0 = time.time()
-        name = spec["name"]
-
-        exc = flat(spec.get("exclude"))
-        exc = np.zeros(V, bool) if exc is None else exc
-        inc = [flat(m) for m in spec.get("include", ())]
-        a_valid = self.valid & ~exc
-        kinds, coup, rule = _endpoint_kinds(a_valid, flat(spec.get("start")), flat(spec.get("end")))
-        nK = len(kinds)
-        if only is not None:
-            rule += "; launched only from " + ("the launch ROI" if self.launch_dir == (0.0, 0.0, 0.0) else
-                                               "the launch ROI, in directions along " +
-                                               "({:.2f}, {:.2f}, {:.2f})".format(*self.launch_dir))
-        elif self.launch_dir != (0.0, 0.0, 0.0):
-            rule += "; launched in directions along ({:.2f}, {:.2f}, {:.2f})".format(*self.launch_dir)
-        subsets = [T for r in range(len(inc) + 1) for T in combinations(range(len(inc)), r)]
-        log.info("%s: %s; %d include ROI(s) -> %d avoid set(s) x %d end kind(s) x (forward + backward)",
-                 name, rule, len(inc), len(subsets), nK)
-        self.ybuf = self._landings()
-        self.rho = wp.zeros((dirs.M, self.Nv), dtype=wp.float32, device=dev)
-        try:
-            launched = self.launched(self._alive(exc))
-            ends, good = np.zeros(V), np.zeros(V)
-            check, solves = [], []
-
-            def avoid_of(T):
-                avoid = exc.copy()
-                for i in T:
-                    avoid |= inc[i]
-                return avoid
-
-            if only is not None:
-                launched = launched * only
-            launch_ok = [k if only is None else k & only for k in kinds]
-            plan = sum(int((launch_ok[i] & ~avoid_of(T)).any()) for T in subsets for i in range(nK))
-            log.info("%s: %d forward + backward pair(s) to solve on %s%s%s", name, plan, dev,
-                     f" ({_settled_free(dev) / 1e9:.1f} of {float(dev.total_memory) / 1e9:.1f} GB free)"
-                     if dev.is_cuda else "", ", each pair's two solves a step of each in turn (one more state on "
-                     f"the device, {40.0 * self.P * self.k3 / 1e9:.2f} GB, and a copy of the density, "
-                     f"{4.0 * dirs.M * self.Nv / 1e9:.2f} GB)" if self.interleave else "")
-            sol = _LiveSolve(name, plan, self.cfg.tol) if self.live_view is not None else None
-            done = 0
-            # flowlines (mpat.flowlines): the bundle's current, every round's (with its sign), each
-            # pointed from the smaller end (flow_k) to the other: the rounds launched from the other end
-            # flow the other way
-            flow_k = (int(np.argmin([int((launch_ok[i] & ~exc).sum()) for i in range(nK)]))
-                      if self.flowlines and nK == 2 else None)
-            if flow_k is not None:
-                flow_J = np.zeros((self.Nv, 3))
-                flow_ends = None
-            for T in subsets:
-                sign = (-1.0) ** len(T)
-                avoid = avoid_of(T)
-                alive = self._alive(avoid)
-                kb = np.stack([k & ~avoid for k in kinds])
-                tag = f" avoiding include {', '.join(str(i + 1) for i in T)}" if T else ""
-                for k in range(nK):
-                    kl = kb[k] & launch_ok[k]             # the end voxels walkers are launched from
-                    if not kl.any():
-                        continue
-                    done += 1
-                    what = f"[{done}/{plan}] {name}{tag}, end kind {k + 1}/{nK}"
-                    bval = self._grid(kl)
-                    tv = (coup[k][:, None] * kb).sum(0)          # what ending in each voxel is worth
-                    tgrid = self._grid(tv) if tv.any() else None
-                    g = inf_b = None
-                    if self.interleave and tgrid is not None:
-                        fw, g, inf_b = self._pair(alive, bval, tgrid, tv, what, sign, kl.astype(np.float64),
-                                                  good, sol, done - 1)
-                    else:
-                        fw = self.forward(alive, bval, what + " forward", targets=[("partner ROIs", tv)])
-                    if fw is None:
-                        continue
-                    C, leave, nst, inf_f = fw
-                    del fw                                # C alone holds the walkers: freed after its tallies
-                    reach = np.zeros(V)
-                    if tgrid is not None:
-                        if g is None:
-                            # the movie's bottom row: the bundle so far, from all of the forward's walkers
-                            # (held anyway, for the density) and the importance at each step: exact, and the
-                            # bundle itself at the last step (_preview: a copy of the density, no other state)
-                            prev = None if self.movie is None else (
-                                lambda g_, C=C, tg=tgrid, bv=bval, sg=sign, kd=kl.astype(np.float64):
-                                self._preview(alive, C, g_, tg, bv, sg, kd, good)[0])
-                            g, inf_b = self.backward(alive, tgrid, nst, what + " backward", preview=prev)
-                        if flow_k is not None:          # this round's current: rho's after less before
-                            flow_J -= (1.0 if k == flow_k else -1.0) * (self.rho.numpy().T @ dirs.v)
-                        reach = self._finish(alive, C, g, tgrid, bval, sign)
-                        del g
-                        if flow_k is not None:
-                            flow_J += (1.0 if k == flow_k else -1.0) * (self.rho.numpy().T @ dirs.v)
-                            if k == flow_k and not T:
-                                flow_ends = (tv, kl)
-                    del C
-                    from_k = kl * reach               # walkers launched in kind k that end in a partner ...
-                    into = tv * leave                  # ... counted where they end
-                    ends += sign * (from_k + into)
-                    good += sign * from_k
-                    a, b = from_k.sum(), into.sum()
-                    check.append(abs(a - b) / max(abs(a), abs(b), 1e-300))
-                    solves.append(dict(avoid=[i + 1 for i in T], kind=k + 1, forward=inf_f, backward=inf_b))
-            rho_h = self.rho.numpy().T
-        finally:
-            self.ybuf = self.rho = self.rho_tmp = None
-        dens = rho_h.sum(1, dtype=np.float64)
-        expected = float(good.sum())
-        density = np.zeros(V, np.float32)
-        density[self.lin] = np.clip(dens, 0, None)
-        if flow_k is not None and flow_ends is not None:
-            self.flow = self._flow(flow_J, density, *flow_ends, name)
-            if rule.startswith("one end in start, the other in end"):
-                self.flow["toward"] = ("end", "start")[flow_k]
-        odf_ijk, odf_coef = visitation_odf(dirs, self.ijk, rho_h, dens)
-        del rho_h
-        seed = np.divide(good, launched, out=np.zeros(V), where=launched > 0)
-        info = dict(model=f"fixed-step walkers, Lagrange-Galerkin (mpat.galerkin): quadratic densities in "
-                          f"{self.kb}^3 bins per voxel",
-                    config=self.cfg.key(), endpoint_rule=rule, step_mm=self.smm, bins_per_voxel_side=self.kb,
-                    white_matter_voxels=self.Nv, expected_bundle_streamlines=expected,
-                    launched_walkers=float((launched * a_valid).sum()),
-                    endpoint_mass_check=float(ends.sum() / max(2 * expected, 1e-300)),
-                    transport_identity=float(max(check) if check else 0.0),
-                    n_solves=int(sum(1 + (s["backward"] is not None) for s in solves)), n_columns=nK,
-                    sweeps=int(sum(s["forward"]["steps"] + (s["backward"] or {}).get("steps", 0) for s in solves)),
-                    solves=solves, tolerance=self.cfg.tol,
-                    negative_mass_before_clip=dict(density=float(-dens[dens < 0].sum()),
-                                                   endpoints=float(-ends[ends < 0].sum())),
-                    seconds=round(time.time() - t0, 1))
-        log.info("%s: %.3g expected walkers in the bundle (of %.3g launched); endpoint check %.4f, transport identity "
-                 "%.1e; %d steps in %.0fs", name, expected, info["launched_walkers"], info["endpoint_mass_check"],
-                 info["transport_identity"], info["sweeps"], info["seconds"])
-        if self.interleave:
-            info["interleaved"] = True
-        if self.flow is not None and "toward" in self.flow:
-            info["current_toward"] = self.flow["toward"]
-        shape = self.shape
-        if sol is not None:
-            sol.finish(density.reshape(shape), expected)
-            self.live_view.update(sol)
-        return TransportResult(name, density.reshape(shape), np.clip(ends, 0, None).astype(np.float32).reshape(shape),
-                               np.clip(seed, 0, 1).astype(np.float32).reshape(shape), odf_ijk, odf_coef, info)
+        res = channels.bundles(self, [spec], max_batch=max_batch)[0]
+        self.flow = self.flows.pop(spec["name"], None) if self.flowlines else None
+        return res
 
     # -------------------------------------------------------------- bundles from seeds (pyAFQ's seeding)
     def _starts(self, seeds, sidx, peak, chunk=200000):
@@ -2342,13 +1548,13 @@ class Galerkin:
         drawing its direction as a turn does there (f w over the cone's directions; with points, f at
         the seed itself).  The halves draw independently.  Returns a dict: per half h, ``hseed`` its
         seed and ``hlin`` its seed's voxel (flat index; -1 outside the grid); per (half, direction)
-        entry ``eh`` its half, ``inv`` its (state, bin) as an index of ``uniq`` (state x kb^3 + bin)
-        and ``prob``; ``phi`` the seeds' coefficients (n, 10); ``lost`` the seeds' heading mass with
-        fODF at the seed but no state."""
-        dirs, kb, k3 = self.dirs, self.kb, self.k3
+        entry ``eh`` its half, ``inv`` its state as an index of ``uniq`` and ``prob``; ``phi`` the
+        seeds' coefficients (n, 10); ``lost`` the seeds' heading mass with fODF at the seed but no
+        state."""
+        dirs = self.dirs
         seeds = np.asarray(seeds, np.float64).reshape(-1, 3)
         n = len(seeds)
-        g = seeds + 0.5                                 # the bins' frame: voxel i spans [i, i + 1)
+        g = seeds + 0.5                                 # the voxels' frame: voxel i spans [i, i + 1)
         vox = np.floor(g).astype(np.int64)
         inb = np.all((vox >= 0) & (vox < np.asarray(self.shape)), axis=1)
         vid = self.d_vid.numpy()
@@ -2356,16 +1562,13 @@ class Galerkin:
         dv[inb] = vid[tuple(vox[inb].T)]
         slin = np.full(n, -1, np.int64)
         slin[inb] = np.ravel_multi_index(tuple(vox[inb].T), self.shape)
-        gb = np.floor(g * kb).astype(np.int64)
-        bsub = gb - vox * kb
-        sbin = (bsub[:, 0] * kb + bsub[:, 1]) * kb + bsub[:, 2]
-        phi = basis(g * kb - gb)
+        phi = basis(g - vox)
         sidx, peak = np.asarray(sidx, np.int64), np.asarray(peak, np.int64)
         hseed = np.repeat(sidx, 2)
         hcen = np.stack([peak, dirs.rev[peak]], 1).ravel()
         nh = len(hseed)
         eidx = self.d_eidx.numpy()
-        efw = None if self.points else self.d_efw.numpy()
+        efw = None if self.points else self.d_efw.numpy()[:, 0]
         cptr, cidx = dirs.cptr.astype(np.int64), dirs.cidx.astype(np.int64)
         cnt = cptr[1:] - cptr[:-1]
         w = dirs.w.astype(np.float32)
@@ -2395,12 +1598,12 @@ class Galerkin:
             else:
                 fw = np.zeros(len(st))
                 ok = st >= 0
-                fw[ok] = efw[st[ok], sbin[s[ok]] * self.ib]
+                fw[ok] = efw[st[ok]]
             keep = fw > 0
             eh, st, s, fw = eh[keep], st[keep], s[keep], fw[keep]
             tot = np.bincount(eh - a, fw, minlength=chunk)
             EH.append(eh.astype(np.int32))
-            LIN.append(st * k3 + sbin[s])
+            LIN.append(st)
             PR.append((fw / tot[eh - a]).astype(np.float32))
         eh = np.concatenate(EH) if EH else np.zeros(0, np.int32)
         lin = np.concatenate(LIN) if LIN else np.zeros(0, np.int64)
@@ -2417,7 +1620,7 @@ class Galerkin:
         return ((a, min(a + size, n)) for a in range(0, n, size))
 
     def _start_values(self, st, gh):
-        """What each half of ``_starts`` is worth under the backward solve ``gh`` (host, (P, kb^3, 10)):
+        """What each half of ``_starts`` is worth under the backward solve ``gh`` (host, (P, 10)):
         sum over its directions of prob x the state's importance at the seed.  (nh,)."""
         Gu = gh.reshape(-1, 10)[st["uniq"]].astype(np.float64)
         out = np.zeros(st["nh"])
@@ -2428,7 +1631,7 @@ class Galerkin:
         return out
 
     def _start_state(self, st, weight):
-        """The walkers of ``_starts``' halves, half h weighted by ``weight[h]``, as a state on the device."""
+        """The walkers of ``_starts``' halves, half h weighted by ``weight[h]``, as a state (P, 10) on the host."""
         nu = len(st["uniq"])
         acc = np.zeros((nu, 10))
         eh, inv, prob, phi, hseed = st["eh"], st["inv"], st["prob"], st["phi"], st["hseed"]
@@ -2436,10 +1639,9 @@ class Galerkin:
             c = (np.asarray(weight, np.float64)[eh[a:b]] * prob[a:b])[:, None] * phi[hseed[eh[a:b]]]
             for j in range(10):
                 acc[:, j] += np.bincount(inv[a:b], c[:, j], minlength=nu)
-        x0 = np.zeros((self.P * self.k3, 10), np.float32)
+        x0 = np.zeros((self.P, 10), np.float32)
         x0[st["uniq"]] = acc
-        del acc
-        return self.wp.array(x0.reshape(self.P, self.k3, 10), dtype=self.K.vec10, device=self.dev)
+        return x0
 
     def seeded_bundle(self, spec, seeds, starts):
         """One bundle from streamlines seeded as pyAFQ seeds them (its GPU tracker, cuslines): from
@@ -2452,11 +1654,14 @@ class Galerkin:
         TransportResult: density and ends as bundle's, of the expected streamlines in the bundle;
         seed_prob per seed voxel, the share of its streamlines in the bundle.
 
-        Solves: one forward from every half (it sets the backward solves' steps), then per avoid set
+        Solves (mpat.channels.Batch, a channel each, one at a time: a state or two on the device):
+        one forward from every half (it sets the backward solves' steps), then per avoid set
         a backward per end kind (each half's chance to end in it) and per end kind a forward from the
         halves weighted by their partner's chance to end in a matching kind, its density with the
         backward of what ending in each voxel is worth (the halves draw independently, so a pair's
         chance is the product)."""
+        from .channels import Batch
+
         wp, dev, dirs, V = self.wp, self.dev, self.dirs, self.V
         t0 = time.time()
         name = spec["name"]
@@ -2485,37 +1690,36 @@ class Galerkin:
             return o
 
         by_imp = self.cfg.until != "walkers" or self.cfg.prune > 0     # the partner forwards steered by importance
-        state_bytes = 40.0 * self.P * self.k3
+        state_bytes = 40.0 * self.P
         ends, good_seed = np.zeros(V), np.zeros(V)
         count_seed = np.zeros(V)
         np.add.at(count_seed, hlin[0::2][hlin[0::2] >= 0], 1.0)
         expected, check, solves = 0.0, [], []
-        self.ybuf = self._landings()
-        self.rho = wp.zeros((dirs.M, self.Nv), dtype=wp.float32, device=dev)
-        rho_h = None
+        rho = wp.zeros((1, dirs.M, self.Nv), dtype=wp.float32, device=dev)
+        z0 = np.zeros(1, np.int32)                 # (the one pair: channel 0 with itself, into slot 0)
+        bt = None
         try:
             keep0 = (~out_of(exc) & st["used"]).astype(np.float64)
-            alive0 = self._alive(exc)
             fw0 = None
-            vn = None                    # prune: the all-halves walkers' visits per bin (in norm), for the backwards
+            vn = None                    # prune: the all-halves walkers' visits per state (in norm), for the backwards
             if keep0.any():
-                x = self._start_state(st, keep0)
+                bt = Batch(self, 1, avoid=[exc])
                 if self.cfg.prune > 0:
-                    vn = wp.zeros((self.P, self.k3), dtype=wp.float32, device=dev)
-                fw0 = self.forward_from(x, alive0, f"{name} seeds forward (all halves)", keep_sum=False,
-                                        targets=[(f"end kind {k + 1}", kinds[k] & ~exc) for k in range(nK)], vn=vn)
-                del x
-            if fw0 is not None:
-                _, exits0, nsteps, inf0 = fw0
-                if exits0 is not None:
-                    arr0 = [float((exits0 * (kinds[k] & ~exc)).sum()) for k in range(nK)]  # each end kind's arrivals
-                    solves.append(dict(avoid=[], kind=0, forward=inf0, backward=None))
+                    vn = wp.zeros((self.P, 1), dtype=wp.float32, device=dev)
+                fw0 = bt.forward(x0=bt.state(self._start_state(st, keep0)), what=f"{name} seeds forward (all halves)",
+                                 keep_sum=False, vn=vn,
+                                 targets=[[(f"end kind {k + 1}", kinds[k] & ~exc) for k in range(nK)]])
+                bt.release()
+            if fw0 is not None and fw0[3][0] is not None:
+                exits0, nsteps, inf0 = fw0[1][0], int(fw0[2][0]), fw0[3][0]
+                arr0 = [float((exits0 * (kinds[k] & ~exc)).sum()) for k in range(nK)]      # each end kind's arrivals
+                solves.append(dict(avoid=[], kind=0, forward=inf0, backward=None))
                 plan = sum(int((k & ~self._avoid_of(exc, inc, T)).any()) for T in subsets for k in kinds)
                 done = 0
                 for T in subsets:
                     sign = (-1.0) ** len(T)
                     avoid = self._avoid_of(exc, inc, T)
-                    alive = self._alive(avoid)
+                    bt = Batch(self, 1, avoid=[avoid])
                     keep = (~out_of(avoid)).astype(np.float64)
                     kb_ = np.stack([k & ~avoid for k in kinds])
                     tag = f" avoiding include {', '.join(str(i + 1) for i in T)}" if T else ""
@@ -2525,16 +1729,15 @@ class Galerkin:
                         if not kb_[k].any():
                             continue
                         done += 1
-                        g, inf_b = self.backward(alive, self._grid(kb_[k]), nsteps,
-                                                 f"[{done}/{plan}] {name}{tag}, end kind {k + 1}/{nK} backward",
-                                                 prune=(vn, self.cfg.prune, arr0[k])
-                                                 if vn is not None and arr0[k] > 0 else None,
-                                                 converge=self.cfg.tol if exits0 is None else None)
-                        gh[k] = g.numpy().reshape(self.P, self.k3, 10)
+                        g, inf_b = bt.backward(bt.grids([kb_[k]]), [nsteps],
+                                               f"[{done}/{plan}] {name}{tag}, end kind {k + 1}/{nK} backward",
+                                               prune=(vn, self.cfg.prune, arr0[k])
+                                               if vn is not None and arr0[k] > 0 else None)
+                        gh[k] = g.numpy().reshape(self.P, 10)
                         del g
                         Vk[k] = self._start_values(st, gh[k]) * keep
-                        solves.append(dict(avoid=[i + 1 for i in T], kind=k + 1, forward=None, backward=inf_b))
-                        if not T and exits0 is not None:   # every half counted where it ends and at its start
+                        solves.append(dict(avoid=[i + 1 for i in T], kind=k + 1, forward=None, backward=inf_b[0]))
+                        if not T:                          # every half counted where it ends and at its start
                             a, b = Vk[k] @ keep0, float((exits0 * kb_[k]).sum())
                             check.append(abs(a - b) / max(abs(a), abs(b), 1e-300))
                     VA, VB = Vk[:, 0::2], Vk[:, 1::2]
@@ -2562,49 +1765,48 @@ class Galerkin:
                             log.warning("%s: too little GPU memory to steer this forward by its importance (until / "
                                         "prune): it runs as with until=walkers, prune=0", name)
                         if steer:                         # on the device before the forward: it steers it
-                            g = self._state()
-                            g.f.assign(np.ascontiguousarray(gl, np.float32).reshape(self.P, self.k3 * 10))
-                        x = self._start_state(st, W)
-                        fw = self.forward_from(x, alive, f"{name}{tag}, halves whose partner ends in kind "
-                                                         f"{col + 1}/{nK} forward", targets=[("their own ends", tv)],
-                                               conn=(g, self.cfg.until, self.cfg.prune) if steer else None)
-                        del x
-                        if fw is None:
+                            g = bt.state(gl)
+                        C, exits, _, inf_f = bt.forward(
+                            x0=bt.state(self._start_state(st, W)),
+                            what=f"{name}{tag}, halves whose partner ends in kind {col + 1}/{nK} forward",
+                            targets=[[("their own ends", tv)]],
+                            conn=(g, self.cfg.until, self.cfg.prune) if steer else None)
+                        if inf_f[0] is None:
                             continue
-                        C, exits, _, inf_f = fw
-                        del fw
                         if g is None:
-                            g = self._state()
-                            g.f.assign(np.ascontiguousarray(gl, np.float32).reshape(self.P, self.k3 * 10))
+                            g = bt.state(gl)
                         del gl
-                        tgrid = self._grid(tv)
                         t1 = time.perf_counter()
-                        self._finish_core(alive, C, g, tgrid, sign, self.rho)
+                        bt.finish(g, bt.grids([tv]), C=C, pairs=(z0, z0, z0, [sign], z0, [1.0]), rho=rho,
+                                  launches=False)
                         wp.synchronize_device(dev)
                         log.info("  bundle density in %s", _secs(time.perf_counter() - t1))
                         del g, C
-                        into = tv * exits
+                        into = tv * exits[0]
                         ends += sign * into
                         Gl = (coup[:, col][:, None] * Vk).sum(0)
                         a, b = float(W @ Gl), float(into.sum())
                         check.append(abs(a - b) / max(abs(a), abs(b), 1e-300))
-                        solves.append(dict(avoid=[i + 1 for i in T], kind=col + 1, forward=inf_f, backward=None))
+                        solves.append(dict(avoid=[i + 1 for i in T], kind=col + 1, forward=inf_f[0], backward=None))
                     del gh
+                    bt.release()
             del vn
-            rho_h = self.rho.numpy().T
+            rho_h = rho.numpy()[0].T
         finally:
-            self.ybuf = self.rho = None
+            if bt is not None:
+                bt.release()
+            del rho
         dens = rho_h.sum(1, dtype=np.float64)
         density = np.zeros(V, np.float32)
         density[self.lin] = np.clip(dens, 0, None)
         odf_ijk, odf_coef = visitation_odf(dirs, self.ijk, rho_h, dens)
         del rho_h
         seed = np.divide(good_seed, count_seed, out=np.zeros(V), where=count_seed > 0)
-        info = dict(model=f"fixed-step walkers, Lagrange-Galerkin (mpat.galerkin): quadratic densities in "
-                          f"{self.kb}^3 bins per voxel; streamlines seeded as pyAFQ's (one per fODF peak per seed, "
-                          f"halves within the cone of the peak and its reverse)",
+        info = dict(model="fixed-step walkers, Lagrange-Galerkin (mpat.galerkin): a quadratic density per voxel "
+                          "and direction; streamlines seeded as pyAFQ's (one per fODF peak per seed, "
+                          "halves within the cone of the peak and its reverse)",
                     config=self.cfg.key(), endpoint_rule=rule, step_mm=self.smm, step_voxels=self.step_vox,
-                    bins_per_voxel_side=self.kb, white_matter_voxels=self.Nv, expected_bundle_streamlines=expected,
+                    white_matter_voxels=self.Nv, expected_bundle_streamlines=expected,
                     launched_walkers=float(ns),
                     seeding=dict(seeds=int(st["n"]), seeds_in_white_matter=int(st["in_wm"]), streamlines=int(ns),
                                  halves_with_a_heading=int(st["used"].sum()),
@@ -2742,20 +1944,6 @@ def seed_peaks(sh, seeds, sphere="symmetric362", relative=SEED_PEAK_THRESHOLD, s
     return sid, pk
 
 
-def bundle_region(density, transient, floor=1e-3, dilate=2):
-    """Where a voxel solve's bundle density reaches ``floor`` x its peak, grown by ``dilate``
-    voxels (26-connected), within the white matter: the region of a solve in finer bins."""
-    from scipy import ndimage as ndi
-
-    top = float(density.max())
-    if not top > 0:
-        return None
-    reg = density >= floor * top
-    if dilate > 0:
-        reg = ndi.binary_dilation(reg, structure=np.ones((3, 3, 3), bool), iterations=int(dilate))
-    return reg & np.asarray(transient, bool)
-
-
 SHARED_DOMAIN = 0.85     # a bundle whose exclusions leave more of the white matter than this uses the whole
                          # (run's batches: bundles share a model of which each one's own voxels are this much)
 
@@ -2827,19 +2015,16 @@ def _join(groups, spec, i, transient):
 
 
 class Bundles:
-    """Bundles with ``cfg.bins`` bins per voxel side.  Each is solved in whole voxels on the white
-    matter its exclusions leave it -- for a bundle kept to one side, a hemisphere: about half the
-    work -- with the same results, since a walker entering an excluded voxel is lost either way
-    (bundles that exclude little share one model of all of the white matter).  With bins > 1
-    it is then solved in the finer bins within its bundle's region (bundle_region).
-    ``bundle(spec)`` as Galerkin's."""
+    """Bundles, each solved on the white matter its exclusions leave it -- for a bundle kept to one
+    side, a hemisphere: about half the work -- with the same results, since a walker entering an
+    excluded voxel is lost either way (bundles that exclude little share one model of all of the
+    white matter).  ``bundle(spec)`` as Galerkin's."""
 
     def __init__(self, sh, zooms, transient, absorb, cfg, device=None, graphs=None, verbose=False, log_every=None,
                  stop_map=None):
         self.args = (sh, zooms, np.asarray(transient, bool), absorb)
         self.cfg, self.device, self.graphs = cfg, device, graphs
         self.kw = dict(verbose=verbose, log_every=log_every, stop_map=stop_map)
-        self.coarse = cfg if cfg.bins == 1 else replace(cfg, bins=1)
         self.whole = None
         self.movie = None                # a SolveMovie for the next bundle (its models record into it)
         self.live_view = None            # an mpat.live.LiveView its models draw into
@@ -2848,46 +2033,12 @@ class Bundles:
         self.flow = None
         self.seeding = None              # (seeds, starts): every bundle from these seeded streamlines
                                          # (Galerkin.seeded_bundle; seeds_from_mask, seed_peaks), not launches
-        self.rounds_together = True      # a bundle's rounds as channels of one batch, when 2 fit (_together)
-
-    def _together(self, model, spec):
-        """Whether to solve a bundle's rounds (avoid set x end kind) together, as channels of one
-        batch on its own model (mpat.channels.bundles: the same results, its forwards stepped
-        together, then its backwards, each point's fODF computed once for all of them): with
-        rounds_together, launched walkers in whole voxels, no movie, live view, interleaving or
-        launch ROI, 2 rounds or more, and room on the device for at least 2 of them.  Else one
-        round after the other (Galerkin.bundle)."""
-        if not self.rounds_together or self.seeding is not None or model.kb != 1:
-            return False
-        if model.movie is not None or model.live_view is not None or model.interleave:
-            return False
-        if spec.get("launch") is not None or spec.get("launch_dir") is not None:
-            return False
-        from . import channels
-
-        k = len(channels._plan(model, spec)["rounds"])
-        if k < 2:
-            return False
-        fit = channels.max_channels(model, extra=channels.density_bytes(model), cap=k)
-        if fit < 2:
-            log.info("%s: its %d rounds one at a time (room on the device for one: %.1f GB a round)", spec["name"],
-                     k, channels.channel_bytes(model) / 1e9)
-            return False
-        log.info("%s: its %d rounds together, %d channels a batch (%.1f GB a round)", spec["name"], k, fit,
-                 channels.channel_bytes(model) / 1e9)
-        return True
 
     def _solve(self, model, spec):
         model.movie, model.live_view, model.interleave = self.movie, self.live_view, self.interleave
         model.flowlines, model.flow = self.flowlines and self.seeding is None, None
         try:
             if self.seeding is None:
-                if self._together(model, spec):
-                    from . import channels
-
-                    res = channels.bundles(model, [spec])[0]
-                    model.flow = model.flows.pop(spec["name"], None) if model.flowlines else None
-                    return res
                 return model.bundle(spec)
             return model.seeded_bundle(spec, *self.seeding)
         finally:
@@ -2938,17 +2089,15 @@ class Bundles:
             if not reg.any():
                 raise ValueError(f"{spec['name']}: no white matter within {float(spec['soft_max_len']):g} mm of both "
                                  f"its start and its end ROI")
-            return self._model(self.coarse, reg), True
+            return self._model(self.cfg, reg), True
         if exc is None or n > SHARED_DOMAIN * total or n == 0:
             if self.whole is None:
-                self.whole = self._model(self.coarse)
+                self.whole = self._model(self.cfg)
             return self.whole, False
         log.info("%s: solved on the %d white-matter voxels its exclusions leave it (of %d)", spec["name"], n, total)
-        return self._model(self.coarse, reg), True
+        return self._model(self.cfg, reg), True
 
     def bundle(self, spec):
-        if self.cfg.bins > 1:
-            log.info("%s: first in whole voxels, for the region of its %d^3-bin solve", spec["name"], self.cfg.bins)
         near = self._near_ends(spec)
         model, own = self._voxels(spec, near)
         try:
@@ -2958,82 +2107,7 @@ class Bundles:
                 model.release()
         if near is not None:
             res.info["soft_max_len"] = float(spec["soft_max_len"])
-        if self.cfg.bins == 1:
-            return res
-        transient = self.args[2]
-        exc = spec.get("exclude")
-
-        def region(floor):
-            reg = bundle_region(res.density, transient, floor, self.cfg.dilate)
-            if reg is not None and exc is not None:
-                reg &= ~np.asarray(exc, bool)
-            if reg is not None and near is not None:
-                reg &= near
-            return reg
-
-        floor = self.cfg.floor
-        reg = region(floor)
-        if reg is None or not reg.any():
-            log.warning("%s: no bundle in whole voxels; not solved in %d^3 bins", spec["name"], self.cfg.bins)
-            res.info["fine"] = "skipped: no bundle in whole voxels"
-            return res
-        free, need = self._free(), self._fine_bytes(reg, model)
-        if free is not None and need > 0.9 * free:
-            raise MemoryError(
-                f"{spec['name']}: its {self.cfg.bins}^3-bin solve over {int(reg.sum())} voxels (density >= "
-                f"{floor:g} x its peak, grown by {self.cfg.dilate}) needs about {need / 1e9:.1f} GB on the GPU and "
-                f"{free / 1e9:.1f} GB is free.  Fewer bins (--galerkin-bins 2: about "
-                f"{self._fine_bytes(reg, model, 2) / 1e9:.1f} GB), a smaller region (a higher "
-                f"--galerkin-floor, a smaller --galerkin-dilate) or a smaller sphere would fit")
-        log.info("%s: in %d^3 bins within %d voxels (density >= %g x its peak, grown by %d)", spec["name"],
-                 self.cfg.bins, int(reg.sum()), floor, self.cfg.dilate)
-        fine = self._model(self.cfg, reg)
-        try:
-            out = self._solve(fine, spec)
-        finally:
-            fine.release()
-        out.info["voxel_solve"] = {k: res.info[k] for k in ("expected_bundle_streamlines", "launched_walkers",
-                                                            "transport_identity", "endpoint_mass_check", "sweeps",
-                                                            "seconds")}
-        out.info["region_voxels"] = int(reg.sum())
-        out.info["seconds"] = round(out.info["seconds"] + res.info["seconds"], 1)
-        return out
-
-    def _free(self):
-        """Free bytes on the device (None on the CPU: no limit)."""
-        model = self.whole
-        dev = None
-        if model is not None:
-            dev = model.dev
-        else:
-            dev = get_device(self.device)
-        if not dev.is_cuda:
-            return None
-        return _settled_free(dev)
-
-    def _fine_bytes(self, reg, voxels, bins=None):
-        """Device bytes a solve in bins^3 bins (cfg.bins) over the voxels ``reg`` needs, from the voxel
-        model's shares of states and landings per (voxel, direction): the states and landings (two
-        states of 10 coefficients per bin, the landings' buffer), with interp or points the f w and
-        1 / Z tables per bin and the fODF of the voxels and their 26 neighbours (raw_sf: the turns at
-        points read it), and with stop "interp" a flag per point.  (Not, as before, a table per point:
-        the turns at points read the fODF itself.)"""
-        cfg = self.cfg
-        n = int(np.count_nonzero(reg))
-        M, k3 = voxels.dirs.M, (bins or cfg.bins) ** 3
-        P, Lt = voxels.state_share * n * M, voxels.landing_share[0] * n * M
-        ring = voxels.W / max(voxels.Lt, 1)            # (the landings' ring: its share of them)
-        out = 16.0 * n * M + 16.0 * P + 12.0 * Lt + 2 * 40.0 * P * k3 + 40.0 * ring * Lt * k3 + 24.0 * voxels.V + 2e8
-        if cfg.interp or cfg.points:
-            from scipy import ndimage as ndi
-
-            rows = ndi.binary_dilation(np.asarray(reg, bool), np.ones((3, 3, 3), bool))
-            if cfg.interp == "wm":
-                rows &= self.args[2]
-            out += 4.0 * (P + Lt) * k3 + 4.0 * M * int(rows.sum())
-        if cfg.points and cfg.stop == "interp":
-            out += 1.0 * n * k3 * int(cfg.points) ** 3
-        return out
+        return res
 
     def release(self):
         if self.whole is not None:
@@ -3061,14 +2135,14 @@ def _seeding(seed_mask, sh_img, sh, transient, sphere, count, threshold, rng):
 
 
 # ------------------------------------------------------------------ MPAT on top of pyAFQ
-def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", tol=1e-6, max_steps=5000,
-        floor=1e-3, dilate=2, interp="all", points=3, device=None, viz=True, cores=True, mni=False, lgn=None, no_midline=(),
+def run(afq, bundles=None, step=0.5, angle=35.0, sphere="symmetric362", tol=1e-6, max_steps=5000,
+        interp="all", points=3, device=None, viz=True, cores=True, mni=False, lgn=None, no_midline=(),
         out_dir=None, fornix=True, viz_colormap=None, verbose=False, log_every=None, ends_only=False, movie=None,
         seed_mask=None, seed_count=1_000_000, seed_threshold=0.0, seed_rng=0, stop="interp", stop_threshold=0.4,
         stop_grid="fodf", until="ends", prune=1e-9, soft_max_len=0.0, live=None, steer=0.0,
-        flowlines=0, flowline_spacing=None,
+        persistence_memory=0.0, flowlines=0, flowline_spacing=None,
         flowline_continue_floor=1e-4, flowline_formats=("trk",), flowline_seed="bundle", flowline_floor=1e-3,
-        flowline_weights=False, batch="auto", rounds_together=True, **roi_kwargs):
+        flowline_weights=False, batch="auto", **roi_kwargs):
     """Segment pyAFQ's bundles with fixed-step walkers, solved by Lagrange-Galerkin (module
     docstring), on a GPU with Warp.
 
@@ -3090,15 +2164,9 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
                 shared; the turns at points compute each point's fODF once for several solves).
                 Bundles kept to one side are solved together on that hemisphere's white matter, the
                 others on all of it, each with its own exclusions (_join).  N > 1: at most N bundles a
-                batch.  0 or 1: one bundle at a time (its rounds together: rounds_together).  Bins 1,
-                launched bundles, not with live or movie (else one at a time; a bundle
+                batch.  0 or 1: one bundle at a time (its rounds still together, as many as fit).
+                Launched bundles, not with live or movie (else one at a time; a bundle
                 with a soft maximum length: on its own)
-    rounds_together  one bundle at a time: its rounds (avoid set x end kind: launched from each end)
-                as channels of one batch on its own model (mpat.channels.bundles: the same results,
-                its forwards stepped together, then its backwards), when room for 2 is on the device
-                (default True; False: one round after the other, a round's memory at a time)
-    bins        bins per voxel side: 1, 3, 5, ... (> 1: a voxel solve first, then the finer bins
-                within its bundle's region: ``floor``, ``dilate``)
     step        step length: mm (a number, "0.5" or "0.5mm"; default 0.5, as pyAFQ's step_size) or a
                 fraction of the smallest voxel side ("0.5vox"); outside 0.15-1 voxel it warns
     angle       largest turn per step, degrees
@@ -3106,12 +2174,11 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
     tol         a solve stops when the walkers still in the white matter are below this x those
                 launched (1e-4 is plenty for maps; 1e-6 for exact identities)
     max_steps   steps per solve, at most
-    interp      bins > 1: each bin its own fODF, trilinear between voxel centers: "all" (default) from
-                every voxel (grey matter too, as DIPY's trackers), "wm" from the white matter's voxels;
-                "" or "off": each voxel's fODF in all its bins.  (One bin per voxel: its fODF either way.)
-    points      > 0: each bin's walkers turn by the fODF interpolated at points^3 Gauss points of the bin
-                (DIPY's: where each walker is), not one fODF per bin -- fine fODF detail without finer
-                bins; 3 or more (default 3; 0: off)
+    interp      points: the fODF at a point, trilinear between voxel centers: "all" (default) from every
+                voxel (grey matter too, as DIPY's trackers), "wm" from the white matter's voxels
+    points      > 0: each voxel's walkers turn by the fODF interpolated at points^3 Gauss points of the
+                voxel (DIPY's: where each walker is), not one fODF per voxel; 3 or more (default 3; more:
+                finer detail of the fODF within a voxel; 0: off)
     device      the Warp device: None or "cuda" (the first GPU), "cuda:1", "cpu" (slow; testing)
     ends_only   drop the bundles' include ROIs (waypoints): only their start / end ROIs and exclusions
                 (and hemisphere) define them; one avoid set instead of 2^(number of include ROIs).  The
@@ -3122,6 +2189,8 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
                 each frame shows a forward's walkers and its backward's importance at the same step
                 (two rows), then the bundle.  With ``live`` too, the two solves advance together and a
                 third row shows the bundle so far
+    persistence_memory > 0: walkers prefer going straight, their headings correlated over about this many
+                voxels (GalerkinConfig.persistence_memory); 0: off (the default)
     steer       > 0 (points only): curvature steering (GalerkinConfig.steer): each direction's fODF tilted
                 toward the bend of its peak, measured from the neighbouring voxels' peaks; 1: the midpoint
                 rule (walkers follow arcs, not chords); 0: off
@@ -3162,17 +2231,17 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
     out_dir     outputs here instead of <pyAFQ output_dir>/mpat-galerkin
     viz, cores, viz_colormap, mni, lgn, no_midline, fornix, **roi_kwargs: as mpat.run
     Returns {bundle: TransportResult} (a dict per participant for a GroupAFQ)."""
-    kw = dict(bundles=bundles, bins=bins, step=step, angle=angle, sphere=sphere, tol=tol, max_steps=max_steps,
-              floor=floor, dilate=dilate, interp=interp, points=points, device=device, viz=viz, cores=cores,
+    kw = dict(bundles=bundles, step=step, angle=angle, sphere=sphere, tol=tol, max_steps=max_steps,
+              interp=interp, points=points, device=device, viz=viz, cores=cores,
               mni=mni, lgn=lgn, no_midline=no_midline, fornix=fornix, viz_colormap=viz_colormap, verbose=verbose, log_every=log_every,
               ends_only=ends_only, movie=movie, seed_mask=seed_mask, seed_count=seed_count,
               seed_threshold=seed_threshold, seed_rng=seed_rng, stop=stop, stop_threshold=stop_threshold,
               stop_grid=stop_grid, until=until, prune=prune, soft_max_len=soft_max_len, live=live,
-              steer=steer,
+              steer=steer, persistence_memory=persistence_memory,
               flowlines=flowlines, flowline_spacing=flowline_spacing,
               flowline_continue_floor=flowline_continue_floor, flowline_formats=flowline_formats,
               flowline_seed=flowline_seed, flowline_floor=flowline_floor, flowline_weights=flowline_weights,
-              batch=batch, rounds_together=rounds_together, **roi_kwargs)
+              batch=batch, **roi_kwargs)
     if hasattr(afq, "pAFQ_list"):
         return {f"sub-{s}_ses-{t}": run(p, **kw, out_dir=out_dir and str(Path(out_dir) / f"sub-{s}" / f"ses-{t}"))
                 for s, t, p in zip(afq.valid_sub_list, afq.valid_ses_list, afq.pAFQ_list)}
@@ -3207,11 +2276,11 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
         thal = _thalami_if_synthseg(afq, sh_img, not mni)
     step_val, step_unit = parse_step(step)
     stop = "" if stop in (None, "", "voxel", "labels") else stop
-    cfg = GalerkinConfig(bins=int(bins), step=step_val, step_unit=step_unit, angle=float(angle), sphere=sphere,
-                         tol=float(tol), max_steps=int(max_steps), floor=float(floor), dilate=int(dilate),
-                         interp="" if interp in (None, "", "off") else interp, points=int(points or 0),
+    cfg = GalerkinConfig(step=step_val, step_unit=step_unit, angle=float(angle), sphere=sphere,
+                         tol=float(tol), max_steps=int(max_steps),
+                         interp=interp, points=int(points or 0),
                          stop=stop, stop_threshold=float(stop_threshold), until=until, prune=float(prune),
-                         steer=float(steer or 0.0))
+                         steer=float(steer or 0.0), persistence_memory=float(persistence_memory or 0.0))
     stop_map = None
     if stop:
         if not cfg.points:
@@ -3223,7 +2292,7 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
             pv = np.asarray(pve_img.dataobj, np.float32)
             stop_map = (np.ascontiguousarray(pv[..., 2] if pv.ndim == 4 else pv),       # WM PVE (csf, gm, wm)
                         np.linalg.inv(pve_img.affine) @ sh_img.affine)
-            dom = point_domain(stop_map, sh_img.shape[:3], cfg.stop_threshold, cfg.bins, cfg.points)
+            dom = point_domain(stop_map, sh_img.shape[:3], cfg.stop_threshold, cfg.points)
             zp = np.sqrt((pve_img.affine[:3, :3] ** 2).sum(0))
             log.info("stopping as pyAFQ's, on the PVE's own grid (%s, %s mm): walkers in the %d voxels with a turn "
                      "point where the WM PVE, trilinear, exceeds %g (the tissue labels' white matter: %d)",
@@ -3251,7 +2320,6 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
         model = Bundles(sh, zooms, transient, absorb, cfg, device=device, verbose=verbose, log_every=log_every,
                         stop_map=stop_map)
         model.seeding = seeding
-        model.rounds_together = bool(rounds_together)
         model.interleave = bool(live) and seeding is None
         model.flowlines = bool(flowlines) and seeding is None
     view = None
@@ -3271,8 +2339,8 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
     auto = batch in (None, "auto")
     batch = 0 if auto else int(batch or 0)
     if auto or batch > 1:
-        why = [w for w, on in (("bins > 1", cfg.bins > 1), ("a seed mask", seeding is not None), ("live", bool(live)),
-                               ("movie", bool(movie)), ("rounds apart", not rounds_together)) if on]
+        why = [w for w, on in (("a seed mask", seeding is not None), ("live", bool(live)), ("movie", bool(movie)))
+               if on]
         if why:
             (log.info if auto else log.warning)("batch: one bundle at a time with %s", ", ".join(why))
             auto, batch = False, 0
@@ -3310,10 +2378,10 @@ def run(afq, bundles=None, bins=1, step=0.5, angle=35.0, sphere="symmetric362", 
 
         if g["region"] is None:             # (all of the white matter: model.whole, released when done)
             if model.whole is None:
-                model.whole = model._model(model.coarse)
+                model.whole = model._model(model.cfg)
             gm = model.whole
         else:
-            gm = model._model(model.coarse, g["region"])
+            gm = model._model(model.cfg, g["region"])
         gm.flowlines = model.flowlines
         try:
             items = g["items"]
@@ -3435,9 +2503,9 @@ def run_cli(afq, a):
                            ("--save-transitions", getattr(a, "save_transitions", None) is not None)) if on]
     if off:
         log.warning("--galerkin: %s ignored (chain options)", ", ".join(off))
-    return run(afq, bundles=a.bundles, bins=a.galerkin_bins, step=a.galerkin_step, angle=a.angle,
-               sphere=a.galerkin_sphere, tol=a.tol, max_steps=a.galerkin_max_steps, floor=a.galerkin_floor,
-               dilate=a.galerkin_dilate, interp=getattr(a, "galerkin_interp", None) or "all",
+    return run(afq, bundles=a.bundles, step=a.galerkin_step, angle=a.angle,
+               sphere=a.galerkin_sphere, tol=a.tol, max_steps=a.galerkin_max_steps,
+               interp=getattr(a, "galerkin_interp", "all"),
                points=getattr(a, "galerkin_points", 3) or 0,
                device=getattr(a, "gpu", None), viz=not a.no_viz,
                mni=getattr(a, "mni", False), lgn=getattr(a, "lgn", None), no_midline=a.no_midline,
@@ -3452,11 +2520,11 @@ def run_cli(afq, a):
                until=getattr(a, "galerkin_until", "ends"), prune=getattr(a, "galerkin_prune", 1e-9),
                soft_max_len=getattr(a, "galerkin_soft_max_len", 0.0) or 0.0,
                live=getattr(a, "live", None), steer=getattr(a, "galerkin_steer", 0.0) or 0.0,
+               persistence_memory=getattr(a, "galerkin_persistence_memory", 0.0) or 0.0,
                flowlines=getattr(a, "flowlines", 0) or 0, flowline_spacing=getattr(a, "flowline_spacing", None),
                flowline_continue_floor=getattr(a, "flowline_continue_floor", 1e-4),
                flowline_formats=tuple(getattr(a, "flowline_formats", None) or ("trk",)),
                flowline_seed=getattr(a, "flowline_seed", "bundle"),
                flowline_floor=getattr(a, "flowline_floor", 1e-3),
                flowline_weights=getattr(a, "flowline_weights", False),
-               batch=getattr(a, "galerkin_batch", "auto"),
-               rounds_together=not getattr(a, "galerkin_rounds_separately", False))
+               batch=getattr(a, "galerkin_batch", "auto"))

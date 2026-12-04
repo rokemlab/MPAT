@@ -37,7 +37,7 @@ def make():
     ab_peak = ab_plane(steps[-1][3]).max()
     n_ab = LogNorm(ab_peak * 1e-3, ab_peak)
 
-    fig = plt.figure(figsize=(12.4, 4.9))
+    fig = plt.figure(figsize=(11.0, 4.3))
     gs = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1.2], wspace=0.1, top=0.84, bottom=0.14)
     ax1, ax2, ax3 = (fig.add_subplot(gs[i]) for i in range(3))
     P.show_plane(ax1, None)
@@ -47,7 +47,7 @@ def make():
     im2 = ax2.imshow(np.zeros((P.N, P.N)), origin="lower", cmap=cm, norm=n_occ, interpolation="nearest")
     im2b = ax2.imshow(np.zeros((P.N, P.N)), origin="lower", cmap=cmb, norm=n_ab, interpolation="nearest")
     ax2.set_title("occupancy so far")
-    P.label(ax2, (-0.5, -2.5), "blue: walkers absorbed in grey matter / edge", color=P.BLUE, fontsize=9,
+    P.label(ax2, (-0.5, -2.5), "blue: walkers absorbed in\ngrey matter / edge", color=P.BLUE, fontsize=9,
             annotation_clip=False)
     P.label(ax1, (8.5, 27.5), "CSF: never\nentered", color=P.INK2, fontsize=9, ha="center")
     title = fig.text(0.04, 0.94, "", fontsize=13)

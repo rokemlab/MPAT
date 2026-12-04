@@ -19,9 +19,10 @@ sys.path.insert(0, str(HERE))
 
 
 def _even(fig):
-    """H.264 (yuv420p) needs even pixel dimensions."""
+    """H.264 (yuv420p) needs even pixel dimensions.  Half a pixel over each, since matplotlib
+    truncates (4.6 in at 100 dpi is 459.99... px, drawn as 459)."""
     w, h = fig.get_size_inches() * fig.dpi
-    fig.set_size_inches(2 * round(w / 2) / fig.dpi, 2 * round(h / 2) / fig.dpi)
+    fig.set_size_inches((2 * round(w / 2) + 0.5) / fig.dpi, (2 * round(h / 2) + 0.5) / fig.dpi)
 
 
 def render(script, out_dir, fmt="mp4"):
