@@ -39,9 +39,10 @@ writes the same scene as a standalone web page, to open in any browser or share.
 controls for:
 - the layout
 - each bundle's density, core and glyphs
-- the opacities
+- the faintest density and glyphs shown
+- the density falloff and the opacities
 - whether scrolling moves the slices or zooms
 
 The data are embedded, and the page meshes the glyphs itself. NiiVue loads from a CDN; pass
-`niivue_js=` a local `niivue.umd.js` (npm `@niivue/niivue`, `dist/`) to embed it and work
-offline.
+`niivue_js=` a local `niivue.webgl2.iife.js` (npm `@niivue/niivue`, `dist/standalone/`) to
+embed it and work offline.

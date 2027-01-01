@@ -278,8 +278,9 @@ def test_pyafq_end_to_end(tmp_path):
     assert (out / "sub-01_desc-mpat_table.tsv").exists()
     pytest.importorskip("ipyniivue")
     nv = mpat.view(out, glyphs=["A"])
-    assert [m.name for m in nv.meshes] == ["A_core.obj", "B_core.obj", "A_glyphs.mz3"]
-    assert nv.scene.crosshair_pos != [0.5, 0.5, 0.5]
+    sent = {m["body"]["cmd"]: m["body"]["args"][0] for m in nv._msg_inbox}
+    assert [m["name"] for m in sent["loadMeshes"]] == ["A_core.obj", "B_core.obj"]
+    assert sent["addMesh"]["name"] == "A_glyphs.mz3" and len(sent["setCrosshairPos"]) == 3
     # glyphs follow the slices: every voxel >= 1e-2 of the peak is available, the three
     # slices through the crosshair are meshed
     from mpat.viewer import glyph_mesh, save_html, scene
