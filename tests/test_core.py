@@ -118,8 +118,10 @@ def test_tube_and_viewer(tmp_path):
         nib.save(nib.Nifti1Image(a.astype(np.float32), aff), f"{pre}_desc-{k}.nii.gz")
     nib.save(nib.Nifti1Image((d > 0).astype(np.int8), aff), str(tmp_path / "sub-01_desc-mpat_dseg.nii.gz"))
     nv = view(tmp_path)
-    assert [v.name for v in nv.volumes][1:] == ["ARC_logdensity.nii.gz"]
-    assert "mpat_dseg" in nv.volumes[0].name and [m.name for m in nv.meshes] == ["ARC_core.obj"]
+    sent = {m["body"]["cmd"]: m["body"]["args"][0] for m in nv._msg_inbox}
+    back, *dens = [v["name"] for v in sent["loadVolumes"]]
+    assert "mpat_dseg" in back and dens == ["ARC_logdensity.nii.gz"] == [sent["setModulationImage"]]
+    assert [m["name"] for m in sent["loadMeshes"]] == ["ARC_core.obj"]
     assert (tmp_path / "sub-01_bundle-ARC_desc-core.trx").exists()     # computed and saved
 
 

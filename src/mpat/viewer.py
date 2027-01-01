@@ -120,11 +120,9 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
                      ray-marched 3-D render is translucent where the density is low (in the slices
                      too).  NiiVue draws every overlay voxel above its threshold fully opaque
                      whatever the colour map's alpha; this sets its alpha from the density itself
-                     instead (NiiVue's alpha modulation).  0: opaque, as NiiVue draws it, with
-                     ``density_opacity``
-    density_opacity  of the density over the background (falloff=0 only: NiiVue ignores a
-                     modulated volume's opacity) (1: opaque; below ``floor`` the
-                     background shows)
+                     instead (NiiVue's alpha modulation).  0: opaque, as NiiVue draws it
+    density_opacity  of the density over the background, multiplying the falloff (1: opaque at
+                     the peak; below ``floor`` the background shows)
     crop             crop every volume to the content box (the background's non-empty voxels
                      and every bundle above ``floor``, plus 2 voxels), so views fill their space
     core_radius      tube radius in mm
@@ -258,7 +256,7 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
             # a triangulated tube: NiiVue's streamline (.tck) renderer draws nothing in some
             # WebGL builds, while surfaces always render
             S["meshes"].append(dict(role="core", bundle=name, name=f"{name}_core.obj",
-                                    data=tube_obj(xyz, core_radius), rgba255=[*rgb, 255], opacity=1.0))
+                                    data=tube_obj(xyz, core_radius), color=[*(c / 255 for c in rgb), 1.0], opacity=1.0))
         if name not in names or d.max() <= 0:      # empty bundles: no glyphs
             continue
         if f["odf"] is None:
@@ -312,13 +310,9 @@ def scene(folder, bundles=None, t1=None, floor=1e-3, show_density=True, density_
         S["shape"] = list(d.shape)
         if static:             # every glyph at once; the slab still shows one slice in 2-D
             S["meshes"] += [dict(role=g["role"], bundle=g.get("bundle"), name=g["name"], opacity=g["opacity"],
-                                 rgba255=[255, 255, 255, 255], data=glyph_mesh(g, S["affine"]))
+                                 color=[1.0] * 4, data=glyph_mesh(g, S["affine"]))
                             for g in S.pop("glyphs")]
             S["glyphs"] = []
-    if S["focus"] is not None:   # as NiiVue's crosshair: fraction of the RAS-ordered background grid
-        bg = nib.as_closest_canonical(bc_img if back is not None else nib.Nifti1Image(d, A))
-        vox = nib.affines.apply_affine(np.linalg.inv(bg.affine), S["focus"])
-        S["focus_frac"] = [float(x) for x in np.clip((vox + 0.5) / np.array(bg.shape[:3]), 0, 1)]
     return S
 
 
@@ -328,30 +322,29 @@ def view(folder, height=640, **kwargs):
     bundle's density ray-marched by NiiVue's volume renderer, from ``floor`` x its peak, in a
     lit head cut open towards the camera).
     Double-click a view to enlarge it to the whole widget; double-click again for the grid.  ``kwargs``: ``scene``'s options (bundles, t1, floor, glyphs, fodf, ...),
-    then any ``ipyniivue.NiiVue`` option (e.g. back_color=(1, 1, 1, 1))."""
+    then any ``ipyniivue.NiiVue`` option (e.g. background_color=(1, 1, 1, 1))."""
     import asyncio
     import inspect
 
-    from ipyniivue import Mesh, MultiplanarType, NiiVue, ShowRender, SliceType, Volume
+    from ipyniivue import MultiplanarType, NiiVue, ShowRender, SliceType
 
     own = set(inspect.signature(scene).parameters) - {"folder"}
     S = scene(folder, **{k: v for k, v in kwargs.items() if k in own})
     nv_options = {k: v for k, v in kwargs.items() if k not in own}
-    # the three slices and the 3-D render as an equal 2 x 2 grid, using all their space.
-    # Meshes are not seen through the volume (x-ray 0); the 3-D view cuts the head open, lit,
-    # on the side facing the camera, and ray-marches the density (and ROI) overlays into it
-    opts = dict(back_color=(0, 0, 0, 1), slice_type=SliceType.MULTIPLANAR,
-                multiplanar_show_render=ShowRender.ALWAYS, multiplanar_layout=MultiplanarType.GRID,
-                multiplanar_equal_size=True, hero_image_fraction=0.0, is_colorbar=False, mesh_xray=0.0,
-                render_overlay_blend=1.0, clip_plane_color=(0.0, 0.0, 0.0, 0.0), tile_margin=0.0,
-                multiplanar_pad_pixels=0, is_orient_cube=False, mesh_thickness_on_2d=S["slab"] or 4.0)
+    # the three slices and the 3-D render as an equal 2 x 2 grid.  The 3-D view cuts the head
+    # open, lit, on the side facing the camera, and ray-marches the density (and ROI) overlays
+    opts = dict(slice_type=SliceType.MULTIPLANAR, show_render=ShowRender.ALWAYS,
+                multiplanar_type=MultiplanarType.GRID, is_equal_size=True,
+                is_orient_cube_visible=False, is_3d_crosshair_visible=False,
+                clip_plane_color=(0.0, 0.0, 0.0, 0.0), mesh_thickness_on_2d=S["slab"] or 4.0,
+                volume_illumination=0.6, azimuth=110.0, elevation=10.0)
     opts.update(nv_options)
     nv = NiiVue(height=height, **opts)
-    nv.load_volumes([Volume(data=v["data"], name=v["name"], colormap=v["colormap"], opacity=v["opacity"],
-                            **{k: v[k] for k in ("cal_min", "cal_max") if v[k] is not None})
-                     for v in S["volumes"]])
-    fixed = [Mesh(data=m["data"], name=m["name"], rgba255=m["rgba255"], opacity=m["opacity"]) for m in S["meshes"]]
-    shown = {"c": None}
+
+    def item(x, **options):
+        return dict(url=x["data"], name=x["name"], opacity=x["opacity"], **options)
+
+    shown = {"c": None, "n": 0}
 
     def follow(mm):   # glyphs on the three slices through the crosshair
         c = tuple(int(x) for x in np.clip(np.rint(nib.affines.apply_affine(np.linalg.inv(S["affine"]), mm)),
@@ -359,9 +352,13 @@ def view(folder, height=640, **kwargs):
         if c == shown["c"]:
             return
         shown["c"] = c
-        meshes = [Mesh(data=data, name=g["name"], opacity=g["opacity"]) for g in S["glyphs"]
+        meshes = [item({**g, "data": data}) for g in S["glyphs"]
                   if (data := glyph_mesh(g, S["affine"], c)) is not None]
-        nv.meshes = [*fixed, *meshes]
+        for m in meshes:
+            nv.add_mesh(m)
+        for _ in range(shown["n"]):      # the previous glyphs, now that the new ones are drawn
+            nv.remove_mesh(len(S["meshes"]))
+        shown["n"] = len(meshes)
 
     def moved(d):     # debounced: while scrolling, only the slice you stop on is meshed
         shown["mm"] = d["mm"][:3]
@@ -376,77 +373,41 @@ def view(folder, height=640, **kwargs):
         else:
             follow(shown["mm"])
 
+    nv.load_volumes([item(v, colormap=v["colormap"], calMin=v["cal_min"], calMax=v["cal_max"])
+                     for v in S["volumes"]])
+    for v in S["volumes"]:   # opacity from the density itself (see scene's falloff); id = name
+        if v["role"] == "density" and S["falloff"]:
+            nv.set_modulation_image(v["name"], v["name"], S["falloff"])
+    nv.load_meshes([item(m, color=m["color"]) for m in S["meshes"]])
     if S["glyphs"]:
         follow(S["focus"])
-        nv.on_location_change(moved)
-    elif fixed:
-        nv.load_meshes(fixed)
-
-    # double-click a view to have it fill the widget; double-click again for the grid.
-    # ipyniivue reports mouse-ups and crosshair moves only: two quick mouse-ups in one place
-    # are a double-click; a crosshair move just before says which slice, none means 3-D
-    import time
-
-    click = {"t": 0.0, "pos": None, "view": None, "moved": 0.0}
-    views = {0: SliceType.AXIAL, 1: SliceType.CORONAL, 2: SliceType.SAGITTAL}
-
-    def located(d):
-        click["moved"], click["view"] = time.monotonic(), d.get("ax_cor_sag")
-
-    def released(d):
-        if d.get("is_dragging"):
-            return
-        now, pos = time.monotonic(), tuple(d.get("mouse_pos") or (0, 0))
-        double = now - click["t"] < 0.45 and click["pos"] is not None and max(
-            abs(a - b) for a, b in zip(pos, click["pos"])) < 8
-        click["t"], click["pos"] = now, pos
-        if not double:
-            return
-        click["t"] = 0.0
-        if nv.opts.slice_type != SliceType.MULTIPLANAR:
-            nv.set_slice_type(SliceType.MULTIPLANAR)
-        elif now - click["moved"] < 0.6 and click["view"] in views:
-            nv.set_slice_type(views[click["view"]])
-        else:
-            nv.set_slice_type(SliceType.RENDER)
-
-    nv.on_location_change(located)
-    nv.on_mouse_up(released)
     if S["focus"] is not None:
-        nv.scene.crosshair_pos = S["focus_frac"]
-    nv.set_clip_planes([[0.0, nv.scene.render_azimuth + 180, -nv.scene.render_elevation]])
-    nv.on_canvas_attached(lambda *_: nv.set_volume_render_illumination(0.6))   # lit, solid-looking head
-    # opacity from the density itself (alpha modulation by its own image; see scene's falloff).
-    # ipyniivue applies modulation only on a change, once the page holds the volume, and
-    # loads the volumes in order: set it when the last is in, from a cleared state
-    dens_idx = [i for i, v in enumerate(S["volumes"]) if v["role"] == "density"]
-    seen = set()
+        nv.set_crosshair_pos(S["focus"])
+    nv.set_clip_planes([[0.0, nv.azimuth + 180, -nv.elevation]])
+    if S["glyphs"]:
+        nv.on("locationChange", moved)
 
-    def loaded(*args):
-        seen.add(len(seen))
-        if len(seen) < len(S["volumes"]) or not S["falloff"]:
-            return
-        seen.clear()
-        for i in dens_idx:
-            vol = nv.volumes[i]
-            vol.modulate_alpha, vol.modulation_image = 0, None
-            vol.modulate_alpha, vol.modulation_image = S["falloff"], i
+    def enlarge(d):   # the view under the pointer fills the widget; again for the grid
+        if nv.slice_type != SliceType.MULTIPLANAR:
+            nv.slice_type = SliceType.MULTIPLANAR
+        elif d["hit"]:
+            nv.slice_type = d["hit"]["sliceType"]
 
-    nv.on_image_loaded(loaded)
+    nv.on("doubleClick", enlarge)
     nv.bundle_names = [b["name"] for b in S["bundles"]]   # overlay order after the background
     return nv
 
 
 ROI_COLORMAPS = {"include": "green", "exclude": "red"}   # NiiVue colour maps of the ROI overlays
-NIIVUE_CDN = "https://cdn.jsdelivr.net/npm/@niivue/niivue@0.65.0/dist/niivue.umd.js"
+NIIVUE_CDN = "https://cdn.jsdelivr.net/npm/@niivue/niivue@1.0.0-rc.378/dist/standalone/niivue.webgl2.iife.js"
 
 
 def save_html(path, folder, title=None, niivue_js=None, **kwargs):
     """A standalone web page with the same scene as ``view`` (``kwargs``: ``scene``'s
     options), with controls for the layout, each bundle's density / core / glyphs, and the
     opacities.  The data are embedded.  NiiVue loads from a CDN, or from ``niivue_js``, a
-    local ``niivue.umd.js`` (npm package @niivue/niivue, dist/) embedded too, so the page
-    works offline.  Returns the path."""
+    local copy of the file at ``NIIVUE_CDN``, embedded too, so the page works offline.
+    Returns the path."""
     import base64
     import json
     from importlib.resources import files as resources
@@ -475,12 +436,12 @@ def save_html(path, folder, title=None, niivue_js=None, **kwargs):
     if niivue_js is None:
         lib = f'<script src="{NIIVUE_CDN}"></script>'
     else:
-        with open(niivue_js) as fh:
+        with open(niivue_js, encoding="utf-8") as fh:
             lib = "<script>" + fh.read().replace("</script", "<\\/script") + "</script>"
-    page = (resources("mpat") / "viewer.html").read_text()
+    page = (resources("mpat") / "viewer.html").read_text(encoding="utf-8")
     page = (page.replace("__TITLE__", title.replace("<", "&lt;")).replace("__NIIVUE__", lib)
             .replace("__DATA__", json.dumps(S).replace("</", "<\\/")))
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         fh.write(page)
     return path
 

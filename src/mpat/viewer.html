@@ -126,31 +126,24 @@ __NIIVUE__
     status.textContent = "NiiVue did not load (offline?). Save the page with mpat.viewer.save_html(..., niivue_js=...) to embed it.";
     return;
   }
-  const { Niivue, NVImage, NVMesh, SLICE_TYPE, SHOW_RENDER } = window.niivue;
+  const { default: NiiVue, createMesh, SLICE_TYPE, SHOW_RENDER, MULTIPLANAR_TYPE, DRAG_MODE } = window.niivue;
   try {
-    const nv = new Niivue({
-      backColor: [0.039, 0.047, 0.059, 1], multiplanarShowRender: SHOW_RENDER.ALWAYS,
-      multiplanarLayout: 2, multiplanarEqualSize: true, heroImageFraction: 0,
-      meshThicknessOn2D: D.slab || 4, isColorbar: false, dragMode: 1, crosshairWidth: 1,
-      crosshairColor: [1, 0.3, 0.3, 1],
-      // meshes are not seen through the volume; the 3-D view cuts the head open, lit, on the
-      // side facing the camera, and ray-marches the density (and ROI) overlays into it; tiles
-      // use all their space
-      meshXRay: 0, renderOverlayBlend: 1, clipPlaneColor: [0, 0, 0, 0], tileMargin: 0,
-      multiplanarPadPixels: 0, isOrientCube: false,
+    const nv = new NiiVue({
+      backgroundColor: [0.039, 0.047, 0.059, 1], showRender: SHOW_RENDER.ALWAYS,
+      multiplanarType: MULTIPLANAR_TYPE.GRID, isEqualSize: true, meshThicknessOn2D: D.slab || 4,
+      secondaryDragMode: DRAG_MODE.contrast, crosshairColor: [1, 0.3, 0.3, 1],
+      // the 3-D view cuts the head open, lit, on the side facing the camera, and ray-marches the
+      // density (and ROI) overlays into it
+      clipPlaneColor: [0, 0, 0, 0], volumeIllumination: 0.6,
+      isOrientCubeVisible: false, is3DCrosshairVisible: false,
     });
     await nv.attachTo("gl");
     const bytes = (b64) => { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; };
-    for (const v of D.volumes) {
-      const o = { base64: v.data, name: v.name, colormap: v.colormap, opacity: v.opacity };
-      if (v.cal_min !== null) { o.cal_min = v.cal_min; o.cal_max = v.cal_max; }
-      nv.addVolume(await NVImage.loadFromBase64(o));
-    }
-    for (const m of D.meshes)
-      nv.addMesh(await NVMesh.readMesh(bytes(m.data), m.name, nv.gl, m.opacity, new Uint8Array(m.rgba255), true));
-    nv.setSliceType(SLICE_TYPE.MULTIPLANAR);
-    await nv.setVolumeRenderIllumination(0.6);
-    nv.setClipPlanes([[0, nv.scene.renderAzimuth + 180, -nv.scene.renderElevation]]);
+    const url = (x) => "data:;base64," + x.data;   // not a File: in WebKit, NiiVue cannot load one in a page opened from disk
+    await nv.loadVolumes(D.volumes.map((v) => ({ url: url(v), name: v.name, colormap: v.colormap,
+      opacity: v.opacity, calMin: v.cal_min, calMax: v.cal_max })));
+    await nv.loadMeshes(D.meshes.map((m) => ({ url: url(m), name: m.name, opacity: m.opacity, color: m.color })));
+    nv.setClipPlanes([[0, nv.azimuth + 180, -nv.elevation]]);
 
     // ---- glyphs on the three slices through the crosshair, rebuilt as it moves
     const glyphVisible = {}, glyphMesh = {};
@@ -193,42 +186,45 @@ __NIIVUE__
           nv_ += G;
         }
         if (!tris.length) return null;
-        return new NVMesh(pts.subarray(0, 3 * nv_), Uint32Array.from(tris), g.name, rgba.subarray(0, 4 * nv_),
-                          g.opacity, glyphVisible[g.name], nv.gl);
+        return createMesh(pts.slice(0, 3 * nv_), Uint32Array.from(tris), new Uint32Array(rgba.buffer, 0, nv_),
+                          { name: g.name, opacity: g.opacity, visible: glyphVisible[g.name] });
       };
-      const follow = (mm, force) => {
+      const follow = async (mm, force) => {
         lastMM = mm;
         const c = [0, 1, 2].map((k) => Math.min(D.shape[k] - 1, Math.max(0,
           Math.round(Ai[k][0] * mm[0] + Ai[k][1] * mm[1] + Ai[k][2] * mm[2] + Ai[k][3]))));
         if (!force && shown && c.every((x, k) => x === shown[k])) return;
         shown = c;
         for (const g of D.glyphs) {
-          if (glyphMesh[g.name]) nv.removeMesh(glyphMesh[g.name]);
-          glyphMesh[g.name] = build(g, c);
-          if (glyphMesh[g.name]) nv.addMesh(glyphMesh[g.name]);
+          const old = glyphMesh[g.name], mesh = build(g, c);
+          glyphMesh[g.name] = mesh && await nv.addMesh(mesh);
+          if (glyphMesh[g.name]) glyphMesh[g.name].visible = glyphVisible[g.name];   // toggled meanwhile
+          if (old) await nv.removeMesh(nv.meshes.indexOf(old));
         }
       };
+      let queue = Promise.resolve();   // one redraw at a time: meshes are added and removed by index
+      const redraw = (mm, force) => { queue = queue.then(() => follow(mm, force)).catch(console.error); return queue; };
       let timer = null;   // debounced: while scrolling, only the slice you stop on is meshed
-      window.followGlyphs = (mm) => { pending = mm; clearTimeout(timer); timer = setTimeout(() => { if (pending) { follow(pending); pending = null; } }, 150); };
-      follow(D.focus);
-      window.refloorGlyphs = (f) => { glyphFloor = f; clearTimeout(timer); timer = setTimeout(() => follow(lastMM, true), 150); };
+      window.followGlyphs = (mm) => { pending = mm; clearTimeout(timer); timer = setTimeout(() => { if (pending) { redraw(pending); pending = null; } }, 150); };
+      await redraw(D.focus);
+      window.refloorGlyphs = (f) => { glyphFloor = f; clearTimeout(timer); timer = setTimeout(() => redraw(lastMM, true), 150); };
     }
     const setGlyphs = (name, on) => {
       glyphVisible[name] = on;
-      if (glyphMesh[name]) nv.setMeshProperty(glyphMesh[name].id, "visible", on);
+      if (glyphMesh[name]) nv.setMesh(nv.meshes.indexOf(glyphMesh[name]), { visible: on });
       const i = D.meshes.findIndex((m) => m.name === name);     // glyph_planes="all": fixed meshes
-      if (i >= 0) nv.setMeshProperty(nv.meshes[i].id, "visible", on);
+      if (i >= 0) nv.setMesh(i, { visible: on });
     };
     const hasGlyphs = (role, b) => D.glyphs.some((g) => g.role === role && (b === undefined || g.bundle === b))
       || D.meshes.some((m) => m.role === role && (b === undefined || m.bundle === b));
-    const goFocus = () => { if (D.focus_frac) { nv.scene.crosshairPos = [...D.focus_frac]; nv.drawScene(); if (window.followGlyphs) window.followGlyphs(D.focus); } };
+    const goFocus = () => { if (D.focus) nv.setCrosshairPos(D.focus); };
     goFocus();
     status.hidden = true;
 
     // ---- controls
     const vIdx = (role, b) => D.volumes.findIndex((v) => v.role === role && (b === undefined || v.bundle === b));
     const mIdx = (role, b) => D.meshes.findIndex((m) => m.role === role && (b === undefined || m.bundle === b));
-    const showMesh = (i, on) => { if (i >= 0) nv.setMeshProperty(nv.meshes[i].id, "visible", on); };
+    const showMesh = (i, on) => { if (i >= 0) nv.setMesh(i, { visible: on }); };
     // every NiiVue update rebuilds every overlay layer: change the volumes, then update once
     const showVols = (idx, on) => {
       idx = idx.filter((i) => i >= 0);
@@ -241,22 +237,20 @@ __NIIVUE__
     dens.value = firstDensity ? firstDensity.opacity : 0.55;
     $("dens-out").textContent = Number(dens.value).toFixed(2);
     // NiiVue draws every overlay voxel above its threshold fully opaque, whatever the colour
-    // map's alpha; modulating a density by its own image sets its alpha from the density
-    // instead: ((v - cal_min) / (cal_max - cal_min)) ^ falloff.  A modulated volume ignores its
-    // opacity, so a hidden one is also unmodulated
+    // map's alpha; modulating a density by its own image multiplies its opacity by the density:
+    // ((v - calMin) / (calMax - calMin)) ^ falloff
     let falloff = D.falloff || 0;
     const applyDensity = () => {   // a density per bundle, or one for all ("all"): one update
       D.volumes.forEach((vol, i) => {
         if (vol.role !== "density") return;
-        const v = nv.volumes[i], on = !!densOn[vol.bundle];
-        v.opacity = on ? Number(dens.value) : 0;
-        v.modulationImage = on && falloff > 0 ? i : null;
-        v.modulateAlpha = on ? falloff : 0;
+        const v = nv.volumes[i];
+        v.opacity = densOn[vol.bundle] ? Number(dens.value) : 0;
+        v.modulationImage = falloff > 0 ? v.id : undefined;
+        v.modulateAlpha = falloff;
       });
       if (firstDensity) nv.updateGLVolume();
       $("dens-out").textContent = Number(dens.value).toFixed(2);
       $("fall-out").textContent = falloff ? String(falloff) : "off (opaque)";
-      $("dens-row").hidden = !firstDensity || falloff > 0;     // no effect while modulated
     };
     $("fall").value = falloff;
     $("fall").addEventListener("input", (e) => { falloff = Number(e.target.value); applyDensity(); });
@@ -271,7 +265,7 @@ __NIIVUE__
       df.min = le; df.value = Math.log10(firstDensity.floor);
       const setD = () => {
         const v = Number(df.value);
-        D.volumes.forEach((vol, i) => { if (vol.role === "density") nv.volumes[i].cal_min = 1 + 254 * (v - le) / -le; });
+        D.volumes.forEach((vol, i) => { if (vol.role === "density") nv.volumes[i].calMin = 1 + 254 * (v - le) / -le; });
         nv.updateGLVolume();
         $("dfloor-out").textContent = sci(v);   // the 3-D render ray-marches from this level too
       };
@@ -289,7 +283,7 @@ __NIIVUE__
     }
     const bi = vIdx("background");
     if (bi < 0) $("back-row").hidden = true;
-    back.addEventListener("input", () => { nv.setOpacity(bi, Number(back.value)); $("back-out").textContent = Number(back.value).toFixed(2); });
+    back.addEventListener("input", () => { nv.setVolume(bi, { opacity: Number(back.value) }); $("back-out").textContent = Number(back.value).toFixed(2); });
 
     const list = $("bundles");
     const row = (label, rgb, stat) => {
@@ -340,34 +334,30 @@ __NIIVUE__
     }
     const setLayout = (t) => {     // 3 grid, 4 3-D, 0 axial, 1 coronal, 2 sagittal
       $("layout").querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", Number(x.dataset.t) === t));
-      nv.setSliceType(t);
+      nv.sliceType = t;
     };
     for (const btn of $("layout").querySelectorAll("button")) btn.addEventListener("click", () => setLayout(Number(btn.dataset.t)));
     // double-click a view to have it fill the canvas; double-click again (or Esc) for the grid
     const canvas = $("gl");
     canvas.addEventListener("dblclick", (e) => {
-      if (nv.opts.sliceType !== SLICE_TYPE.MULTIPLANAR) return setLayout(SLICE_TYPE.MULTIPLANAR);
-      const r = canvas.getBoundingClientRect(), dpr = nv.uiData.dpr || window.devicePixelRatio || 1;
-      const x = (e.clientX - r.left) * dpr, y = (e.clientY - r.top) * dpr;
-      if (nv.inRenderTile(x, y) >= 0) return setLayout(SLICE_TYPE.RENDER);
-      const i = nv.tileIndex(x, y);
-      if (i >= 0 && nv.screenSlices[i]) setLayout(nv.screenSlices[i].axCorSag);
+      if (nv.sliceType !== SLICE_TYPE.MULTIPLANAR) return setLayout(SLICE_TYPE.MULTIPLANAR);
+      const xy = nv.clientToCanvas(e.clientX, e.clientY), hit = xy && nv.hitTest(...xy);
+      if (hit) setLayout(hit.sliceType);
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && nv.opts.sliceType !== SLICE_TYPE.MULTIPLANAR) setLayout(SLICE_TYPE.MULTIPLANAR);
+      if (e.key === "Escape" && nv.sliceType !== SLICE_TYPE.MULTIPLANAR) setLayout(SLICE_TYPE.MULTIPLANAR);
     });
     for (const btn of $("wheel").querySelectorAll("button")) btn.addEventListener("click", () => {
       $("wheel").querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === btn));
-      nv.opts.dragMode = Number(btn.dataset.m);
+      nv.secondaryDragMode = Number(btn.dataset.m);
     });
-    $("reset").addEventListener("click", () => { nv.scene.pan2Dxyzmm = [0, 0, 0, 1]; nv.scene.volScaleMultiplier = 1; nv.drawScene(); });
+    $("reset").addEventListener("click", () => { nv.pan2Dxyzmm = [0, 0, 0, 1]; nv.scaleMultiplier = 1; });
     const ro = $("readout");
-    nv.onLocationChange = (d) => {
-      if (!d || !d.mm) return;
-      ro.textContent = `x ${d.mm[0].toFixed(1)}  y ${d.mm[1].toFixed(1)}  z ${d.mm[2].toFixed(1)} mm`;
-      if (window.followGlyphs) window.followGlyphs([d.mm[0], d.mm[1], d.mm[2]]);
-    };
-    nv.createOnLocationChange && nv.createOnLocationChange();
+    nv.addEventListener("locationChange", ({ detail: { mm } }) => {
+      ro.textContent = `x ${mm[0].toFixed(1)}  y ${mm[1].toFixed(1)}  z ${mm[2].toFixed(1)} mm`;
+      if (window.followGlyphs) window.followGlyphs([mm[0], mm[1], mm[2]]);
+    });
+    nv.createOnLocationChange();
     window.nv = nv;   // for the console
   } catch (err) {
     status.hidden = false;
